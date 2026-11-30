@@ -42,7 +42,9 @@ public sealed class Updater
 
     public string Repo => string.IsNullOrWhiteSpace(cfg.UpdateRepo) ? BuiltInRepo : cfg.UpdateRepo.Trim();
     public Version? Latest { get; private set; }
-    public bool UpdateAvailable => Latest is not null && Latest > Current && downloadUrl is not null;
+    /// <summary>The latest release carries an update package this program can install.</summary>
+    public bool PackageFound => downloadUrl is not null;
+    public bool UpdateAvailable => Latest is not null && Latest > Current && PackageFound;
     public bool Busy { get; private set; }
     public string Status { get; private set; } = "";
     /// <summary>Raised on the calling (UI) thread whenever the status changes.</summary>
@@ -122,7 +124,7 @@ public sealed class Updater
 
     /// <summary>Downloads the update, checks it, and hands over to a script that swaps the files once this process has exited.</summary>
     /// <returns>True when the caller should now close the program.</returns>
-    public async Task<bool> DownloadAndApplyAsync()
+    public async Task<bool> DownloadAndApplyAsync(bool restart = true)
     {
         if (Busy || !UpdateAvailable) return false;
         Report($"Завантажую {Latest}…", true);
@@ -147,7 +149,7 @@ public sealed class Updater
 
             string staging = Path.Combine(work, "files");
             Report("Встановлюю…", true);
-            Apply(zip, staging, AppContext.BaseDirectory, restart: true);
+            Apply(zip, staging, AppContext.BaseDirectory, restart);
             return true;
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException

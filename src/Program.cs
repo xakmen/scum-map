@@ -156,7 +156,14 @@ public static class Program
     {
         var updater = new Updater(new Config { UpdateRepo = args[1] });
         updater.CheckAsync().GetAwaiter().GetResult();
-        File.WriteAllText(args[2], $"current {Updater.Current}, latest {updater.Latest}, available {updater.UpdateAvailable}, status: {updater.Status}");
+        // With "install", also download the update and swap the files (without restarting).
+        if (args.Length >= 4 && args[3] == "install" && updater.UpdateAvailable)
+        {
+            bool started = updater.DownloadAndApplyAsync(restart: false).GetAwaiter().GetResult();
+            File.WriteAllText(args[2], $"install started {started}, status: {updater.Status}");
+            return started ? 0 : 1;
+        }
+        File.WriteAllText(args[2], $"current {Updater.Current}, latest {updater.Latest}, package {updater.PackageFound}, available {updater.UpdateAvailable}, status: {updater.Status}");
         return 0;
     }
 
