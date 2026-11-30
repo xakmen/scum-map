@@ -13,7 +13,7 @@ namespace ScumMap;
 internal static class PanelParts
 {
     public static Image Badge(MarkerCategory category, double size = 18) =>
-        new() { Source = new DrawingImage(category.Badge), Width = size, Height = size };
+        new() { Source = category.Badge, Width = size, Height = size };
 
     public static ScrollViewer Scroll(UIElement content) => new()
     {

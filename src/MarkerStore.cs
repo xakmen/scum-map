@@ -12,6 +12,10 @@ namespace ScumMap;
 public sealed class MarkerCategory
 {
     public int Id { get; init; }
+    /// <summary>The original English name; pictograms and defaults are keyed by it.</summary>
+    public string Key { get; init; } = "";
+    public string SectionKey { get; init; } = "";
+    /// <summary>The name shown to the user.</summary>
     public string Name { get; init; } = "";
     public string Section { get; init; } = "";
     public Brush Fill { get; init; } = Brushes.Gray;
@@ -19,8 +23,12 @@ public sealed class MarkerCategory
     public Pen Ring { get; init; } = new(Brushes.White, 1);
     public bool Enabled { get; set; }
     public int Count { get; set; }
-    /// <summary>A round badge with the category's pictogram, centred on the origin, 20 px across.</summary>
-    public Drawing Badge { get; set; } = new DrawingGroup();
+    /// <summary>
+    /// The category's round pictogram badge and its small dot, as ready-made pictures.
+    /// Drawing thousands of pictures is far cheaper than re-tessellating glyph outlines every frame.
+    /// </summary>
+    public ImageSource? Badge { get; set; }
+    public ImageSource? Dot { get; set; }
 }
 
 public sealed class MapMarker
@@ -65,17 +73,50 @@ public sealed class MarkerStore
             categories.Clear();
             markers.Clear();
         }
+        var ukrainian = StringComparer.Create(new System.Globalization.CultureInfo("uk-UA"), ignoreCase: true);
         Categories = categories.Values
-            .OrderBy(c => c.Section == OtherSection ? 1 : 0) // the catch-all section goes last
-            .ThenBy(c => c.Section, StringComparer.Ordinal)
-            .ThenBy(c => c.Name, StringComparer.Ordinal)
+            .OrderBy(c => c.SectionKey == OtherSection ? 1 : 0) // the catch-all section goes last
+            .ThenBy(c => c.Section, ukrainian)
+            .ThenBy(c => c.Name, ukrainian)
             .ToList();
 
         HashSet<int>? saved = cfg.EnabledCategories is null ? null : new HashSet<int>(cfg.EnabledCategories);
         foreach (MarkerCategory c in Categories)
         {
-            c.Enabled = saved is null ? !SectionsOffByDefault.Contains(c.Section) : saved.Contains(c.Id);
-            c.Badge = MarkerIcons.BuildBadge(c);
+            c.Enabled = saved is null ? !SectionsOffByDefault.Contains(c.SectionKey) : saved.Contains(c.Id);
+            (c.Badge, c.Dot) = MarkerIcons.BuildPictures(c);
+        }
+        BuildGrid();
+    }
+
+    // ---- Spatial index: the map cut into GridSide x GridSide buckets ----
+    private const int GridSide = 48;
+    private readonly List<MapMarker>[] buckets = new List<MapMarker>[GridSide * GridSide];
+    private double gridMinX, gridMinY, gridStepX, gridStepY;
+
+    private void BuildGrid()
+    {
+        gridMinX = Math.Min(cfg.WorldLeftX, cfg.WorldRightX);
+        gridMinY = Math.Min(cfg.WorldTopY, cfg.WorldBottomY);
+        gridStepX = Math.Abs(cfg.WorldLeftX - cfg.WorldRightX) / GridSide;
+        gridStepY = Math.Abs(cfg.WorldTopY - cfg.WorldBottomY) / GridSide;
+        for (int i = 0; i < buckets.Length; i++) buckets[i] = new List<MapMarker>();
+        foreach (MapMarker m in markers) buckets[CellY(m.Y) * GridSide + CellX(m.X)].Add(m);
+    }
+
+    private int CellX(double x) => Math.Clamp((int)((x - gridMinX) / gridStepX), 0, GridSide - 1);
+    private int CellY(double y) => Math.Clamp((int)((y - gridMinY) / gridStepY), 0, GridSide - 1);
+
+    /// <summary>The enabled markers in the buckets touching a world rectangle (a superset of those inside it).</summary>
+    private IEnumerable<MapMarker> InRect(double x0, double y0, double x1, double y1)
+    {
+        int cx0 = CellX(Math.Min(x0, x1)), cx1 = CellX(Math.Max(x0, x1));
+        int cy0 = CellY(Math.Min(y0, y1)), cy1 = CellY(Math.Max(y0, y1));
+        for (int cy = cy0; cy <= cy1; cy++)
+        for (int cx = cx0; cx <= cx1; cx++)
+        {
+            foreach (MapMarker m in buckets[cy * GridSide + cx])
+                if (m.Category.Enabled) yield return m;
         }
     }
 
@@ -91,11 +132,14 @@ public sealed class MarkerStore
             var ring = new Pen(ink, 1.2);
             ring.Freeze();
             int id = c.GetProperty("id").GetInt32();
+            string key = Str(c, "name") ?? $"#{id}", sectionKey = Str(c, "section") ?? OtherSection;
             categories[id] = new MarkerCategory
             {
                 Id = id,
-                Name = Str(c, "name") ?? $"#{id}",
-                Section = Str(c, "section") ?? OtherSection,
+                Key = key,
+                SectionKey = sectionKey,
+                Name = Translations.Of(key),
+                Section = Translations.Of(sectionKey),
                 Fill = fill,
                 Ink = ink,
                 Ring = ring,
@@ -126,6 +170,12 @@ public sealed class MarkerStore
         catch (FormatException) { return fallback; }
     }
 
+    /// <summary>For benchmarks: switches every category without saving the choice.</summary>
+    public void SetEnabledQuietly(bool all)
+    {
+        foreach (MarkerCategory c in Categories) c.Enabled = all;
+    }
+
     public void SetEnabled(IEnumerable<MarkerCategory> categories, bool enabled)
     {
         foreach (MarkerCategory c in categories) c.Enabled = enabled;
@@ -138,36 +188,28 @@ public sealed class MarkerStore
     /// Draws every enabled marker inside the viewport: plain dots when the map is
     /// zoomed far out, pictogram badges of the given scale otherwise.
     /// </summary>
+    /// <param name="world">Two opposite corners of the viewport in world units, so only nearby buckets are visited.</param>
     public void Draw(DrawingContext dc, Func<double, double, Point> toScreen, double width, double height,
-        bool badges, double scale)
+        bool badges, double scale, (double X0, double Y0, double X1, double Y1) world)
     {
-        double reach = badges ? 12 * scale : 4;
-        foreach (MapMarker m in markers)
+        double half = badges ? MarkerIcons.BadgeSize * scale / 2 : MarkerIcons.DotSize / 2;
+        foreach (MapMarker m in InRect(world.X0, world.Y0, world.X1, world.Y1))
         {
-            if (!m.Category.Enabled) continue;
             Point p = toScreen(m.X, m.Y);
-            if (p.X < -reach || p.Y < -reach || p.X > width + reach || p.Y > height + reach) continue;
-            if (!badges)
-            {
-                dc.DrawEllipse(m.Category.Fill, m.Category.Ring, p, 3.5, 3.5);
-                continue;
-            }
-            dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, p.X, p.Y));
-            dc.DrawDrawing(m.Category.Badge);
-            dc.Pop();
+            if (p.X < -half || p.Y < -half || p.X > width + half || p.Y > height + half) continue;
+            ImageSource? picture = badges ? m.Category.Badge : m.Category.Dot;
+            if (picture is not null) dc.DrawImage(picture, new Rect(p.X - half, p.Y - half, half * 2, half * 2));
         }
     }
 
-    /// <summary>The enabled marker closest to a screen point, if one is within reach.</summary>
-    public MapMarker? FindNear(Func<double, double, Point> toScreen, Point at, double maxPixels)
+    /// <summary>The enabled marker closest to a world point, if one is within the given distance (world units).</summary>
+    public MapMarker? FindNear(double x, double y, double maxDistance)
     {
         MapMarker? best = null;
-        double bestDist = maxPixels * maxPixels;
-        foreach (MapMarker m in markers)
+        double bestDist = maxDistance * maxDistance;
+        foreach (MapMarker m in InRect(x - maxDistance, y - maxDistance, x + maxDistance, y + maxDistance))
         {
-            if (!m.Category.Enabled) continue;
-            Point p = toScreen(m.X, m.Y);
-            double d = (p.X - at.X) * (p.X - at.X) + (p.Y - at.Y) * (p.Y - at.Y);
+            double d = (m.X - x) * (m.X - x) + (m.Y - y) * (m.Y - y);
             if (d <= bestDist) { best = m; bestDist = d; }
         }
         return best;
@@ -250,14 +292,44 @@ public static class MarkerIcons
         return pen;
     }
 
-    public static Drawing BuildBadge(MarkerCategory category)
+    /// <summary>On-screen size of a badge at scale 1, and of a dot, in device-independent pixels.</summary>
+    public const double BadgeSize = 23, DotSize = 9;
+
+    /// <summary>The badge and the dot for a category, rendered once at double resolution.</summary>
+    public static (ImageSource Badge, ImageSource Dot) BuildPictures(MarkerCategory category)
+    {
+        var dot = new DrawingGroup();
+        using (DrawingContext dc = dot.Open())
+            dc.DrawEllipse(category.Fill, category.Ring, new Point(0, 0), 3.5, 3.5);
+        return (Rasterise(BuildBadge(category), BadgeSize), Rasterise(dot, DotSize));
+    }
+
+    /// <summary>Renders a drawing centred on the origin into a square bitmap, two pixels per unit.</summary>
+    private static ImageSource Rasterise(Drawing drawing, double size)
+    {
+        const double pixelsPerUnit = 2;
+        var visual = new DrawingVisual();
+        using (DrawingContext dc = visual.RenderOpen())
+        {
+            dc.PushTransform(new ScaleTransform(pixelsPerUnit, pixelsPerUnit));
+            dc.PushTransform(new TranslateTransform(size / 2, size / 2));
+            dc.DrawDrawing(drawing);
+        }
+        int pixels = (int)Math.Ceiling(size * pixelsPerUnit);
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(pixels, pixels, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        bitmap.Freeze();
+        return bitmap;
+    }
+
+    private static Drawing BuildBadge(MarkerCategory category)
     {
         const double radius = 10, glyphBox = 12;
         var group = new DrawingGroup();
         using (DrawingContext dc = group.Open())
         {
             dc.DrawEllipse(category.Fill, Outline, new Point(0, 0), radius, radius);
-            Geometry? glyph = ByName.TryGetValue(category.Name, out string[]? candidates) ? FirstGlyph(candidates) : null;
+            Geometry? glyph = ByName.TryGetValue(category.Key, out string[]? candidates) ? FirstGlyph(candidates) : null;
             if (glyph is not null)
             {
                 Rect b = glyph.Bounds;

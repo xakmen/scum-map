@@ -186,7 +186,12 @@ public sealed class MapView : FrameworkElement
         layers.Draw(dc, ToScreen, s, s);
         DrawSectorGrid(dc, cfg, ToScreen, s, s, dip, labels: !layers.HasImagery, GridPen);
         // Pictogram badges up close, plain dots once the view is wide enough for them to pile up.
-        if (HasFix && cfg.MarkersOnMinimap) markers.Draw(dc, ToScreen, s, s, badges: cfg.ViewMeters <= 2500, 0.85);
+        if (HasFix && cfg.MarkersOnMinimap)
+        {
+            double half = viewUnits / 2;
+            markers.Draw(dc, ToScreen, s, s, badges: cfg.ViewMeters <= 2500, 0.85,
+                (px - half, py - half, px + half, py + half));
+        }
 
         if (HasFix)
         {

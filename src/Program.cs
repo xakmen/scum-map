@@ -19,6 +19,7 @@ public static class Program
         if (args.Length >= 2 && args[0] == "--selftest") return SelfTest(args[1]);
         if (args.Length >= 5 && args[0] == "--snapshot") return Snapshot(args);
         if (args.Length >= 3 && args[0] == "--snapshot-panel") return SnapshotPanel(args);
+        if (args.Length >= 2 && args[0] == "--bench") return Bench(args);
         if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
         if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
@@ -195,6 +196,7 @@ public static class Program
         view.Measure(new Size(width, height));
         view.Arrange(new Rect(0, 0, width, height));
         view.UpdateLayout();
+        if (view is FullMapView fullMap) fullMap.ForceRender(); // it draws on demand, not in OnRender
         var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         target.Render(view);
         var png = new PngBitmapEncoder();
@@ -235,8 +237,36 @@ public static class Program
         SavePng(view, size, size, args[1]); // first pass asks for the tiles it needs
         s.Nav.Update();
         Pump(2.5);
-        view.InvalidateVisual();
+        if (!full) view.InvalidateVisual();
         SavePng(view, size, size, args[1]);
+        return 0;
+    }
+
+    /// <summary>--bench out.txt : times redraws of the full map, to catch rendering that is too slow to feel smooth.</summary>
+    private static int Bench(string[] args)
+    {
+        Config cfg = Config.Load();
+        Services s = MakeServices(cfg, out MapLayers layers);
+        s.Markers.SetEnabledQuietly(all: true);
+        s.Player.AddSample(new Location(-109043, -337618, 0, 40));
+        var view = new FullMapView(cfg, layers, s.Player, s.Markers, s.Nav);
+        view.Measure(new Size(1080, 1080));
+        view.Arrange(new Rect(0, 0, 1080, 1080));
+
+        var sb = new StringBuilder();
+        foreach (double zoom in new[] { 1.0, 3.0, 8.0 })
+        {
+            view.Fit();
+            if (zoom > 1) view.ZoomAtPlayer(zoom);
+            view.ForceRender();
+            Pump(1.5); // let the tiles for this view load
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            const int frames = 200;
+            for (int i = 0; i < frames; i++) view.ForceRender();
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                $"zoom x{zoom}: {watch.Elapsed.TotalMilliseconds / frames:0.00} ms per full redraw, all {s.Markers.Count} markers enabled"));
+        }
+        File.WriteAllText(args[1], sb.ToString());
         return 0;
     }
 

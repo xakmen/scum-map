@@ -7,7 +7,10 @@ using System.Windows.Threading;
 
 namespace ScumMap;
 
-/// <summary>A translucent panel beside the map. Like the map, it never takes keyboard focus.</summary>
+/// <summary>
+/// A panel beside the map. Like the map, it never takes keyboard focus. It is an ordinary
+/// opaque window on purpose: a see-through one is composed in software and feels sluggish.
+/// </summary>
 public sealed class SidePanelWindow : Window
 {
     private IntPtr hwnd;
@@ -16,8 +19,7 @@ public sealed class SidePanelWindow : Window
     {
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
-        AllowsTransparency = true;
-        Background = Brushes.Transparent;
+        Background = new SolidColorBrush(Color.FromRgb(0x12, 0x13, 0x14));
         Topmost = true;
         ShowInTaskbar = false;
         ShowActivated = false;

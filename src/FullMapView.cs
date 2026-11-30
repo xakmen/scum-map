@@ -2,67 +2,124 @@ using System;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
-using FormattedText = System.Windows.Media.FormattedText;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace ScumMap;
 
-/// <summary>The full-screen map: drag to pan, wheel to zoom, middle-click to centre on the player.</summary>
+/// <summary>
+/// The full map: drag to pan, wheel to zoom, right-click to set the navigation target,
+/// middle-click to centre on the player.
+///
+/// It is drawn as two layers. The map layer (tiles, grid, markers, route) is only redrawn
+/// when the view or the data changes; the overlay (hover label, coordinate read-outs)
+/// is redrawn on every mouse move, which therefore costs almost nothing.
+/// </summary>
 public sealed class FullMapView : FrameworkElement
 {
     private readonly Config cfg;
     private readonly MapLayers layers;
     private readonly MapView player;
+    private readonly MarkerStore markers;
+    private readonly Navigator nav;
+    private readonly DrawingVisual mapLayer = new(), overlay = new();
 
-    private double centreX, centreY; // world point at the middle of the screen
+    private double centreX, centreY; // world point at the middle of the view
     private double ppu;              // screen pixels per world unit
     private Point? dragFrom;
     private Point mouse;
     private bool mouseInside;
-
-    private static readonly Brush Backdrop = new SolidColorBrush(Color.FromRgb(0x10, 0x13, 0x15));
-    private static readonly Pen GridPen = MapView.FrozenPen(Color.FromArgb(0x90, 0, 0, 0), 1.5);
-
-    private readonly MarkerStore markers;
     private MapMarker? hovered;
+    private bool mapDirty, overlayDirty, renderQueued;
 
-    private readonly Navigator nav;
+    private static readonly Brush Backdrop = Ui.Make(0xFF, 0x10, 0x13, 0x15);
+    private static readonly Pen GridPen = MapView.FrozenPen(Color.FromArgb(0x90, 0, 0, 0), 1.5);
 
     public FullMapView(Config cfg, MapLayers layers, MapView player, MarkerStore markers, Navigator nav)
     {
-        this.nav = nav;
-        nav.Changed += Refresh;
         this.cfg = cfg;
         this.layers = layers;
         this.player = player;
         this.markers = markers;
-        markers.Changed += Refresh;
-        Backdrop.Freeze();
+        this.nav = nav;
         Focusable = false;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
+        AddVisualChild(mapLayer);
+        AddVisualChild(overlay);
 
-        layers.TileLoaded += Refresh;
-        player.PlayerMoved += Refresh;
+        layers.TileLoaded += RequestMap;
+        markers.Changed += RequestMap;
+        nav.Changed += RequestMap;
+        player.PlayerMoved += RequestMap;
+        IsVisibleChanged += (_, _) => RequestMap();
     }
 
-    private void Refresh()
+    protected override int VisualChildrenCount => 2;
+    protected override Visual GetVisualChild(int index) => index == 0 ? mapLayer : overlay;
+    protected override void OnRenderSizeChanged(SizeChangedInfo info) => RequestMap();
+
+    // ---- Redraw scheduling: any number of requests within a frame become one redraw ----
+
+    private void RequestMap()
     {
-        if (IsVisible) InvalidateVisual();
+        mapDirty = overlayDirty = true;
+        Queue();
     }
+
+    private void RequestOverlay()
+    {
+        overlayDirty = true;
+        Queue();
+    }
+
+    private void Queue()
+    {
+        if (renderQueued || !IsVisible) return;
+        renderQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, RenderNow);
+    }
+
+    /// <summary>Redraws whatever is out of date right away. Also used for off-screen snapshots.</summary>
+    public void RenderNow()
+    {
+        renderQueued = false;
+        if (ActualWidth <= 0 || ActualHeight <= 0) return;
+        if (ppu <= 0) FitView();
+        if (mapDirty) DrawMap();
+        if (overlayDirty) DrawOverlay();
+        mapDirty = overlayDirty = false;
+    }
+
+    /// <summary>For snapshots: marks everything stale regardless of visibility and redraws.</summary>
+    public void ForceRender()
+    {
+        mapDirty = overlayDirty = true;
+        RenderNow();
+    }
+
+    // ---- View ----
 
     private double MapUnits => Math.Abs(cfg.WorldRightX - cfg.WorldLeftX);
     private double SignX => Math.Sign(cfg.WorldRightX - cfg.WorldLeftX);
     private double SignY => Math.Sign(cfg.WorldBottomY - cfg.WorldTopY);
     // The scale at which the map exactly covers the window (its longer side, if it is not square).
     private double FitPpu => Math.Max(ActualWidth, ActualHeight) / MapUnits;
+    // Badges appear once the map is zoomed in enough for them not to pile up.
+    private bool Badges => ppu > FitPpu * 2.2;
+    private double HitRadius => Badges ? 12 : 8;
 
-    /// <summary>Shows the whole island, as the game's own map does when it opens.</summary>
-    public void Fit()
+    private void FitView()
     {
         ppu = FitPpu;
         centreX = (cfg.WorldLeftX + cfg.WorldRightX) / 2;
         centreY = (cfg.WorldTopY + cfg.WorldBottomY) / 2;
-        InvalidateVisual();
+    }
+
+    /// <summary>Shows the whole island, as the game's own map does when it opens.</summary>
+    public void Fit()
+    {
+        FitView();
+        RequestMap();
     }
 
     /// <summary>Centres on the player and magnifies the fitted view by the given factor.</summary>
@@ -71,7 +128,7 @@ public sealed class FullMapView : FrameworkElement
         ppu = Math.Clamp(FitPpu * factor, FitPpu, 1 / 40.0);
         if (player.HasFix) { centreX = player.PlayerX; centreY = player.PlayerY; }
         ClampCentre();
-        InvalidateVisual();
+        RequestMap();
     }
 
     private Point ToScreen(double wx, double wy) =>
@@ -94,6 +151,8 @@ public sealed class FullMapView : FrameworkElement
         return min > max ? (edgeA + edgeB) / 2 : Math.Clamp(centre, min, max);
     }
 
+    // ---- Mouse ----
+
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         if (ppu <= 0) return;
@@ -107,7 +166,7 @@ public sealed class FullMapView : FrameworkElement
         centreX = wx - (at.X - ActualWidth / 2) / (SignX * ppu);
         centreY = wy - (at.Y - ActualHeight / 2) / (SignY * ppu);
         ClampCentre();
-        InvalidateVisual();
+        RequestMap();
     }
 
     protected override void OnMouseDown(MouseButtonEventArgs e)
@@ -122,7 +181,7 @@ public sealed class FullMapView : FrameworkElement
             centreX = player.PlayerX;
             centreY = player.PlayerY;
             ClampCentre();
-            InvalidateVisual();
+            RequestMap();
         }
         else if (e.ChangedButton == MouseButton.Right)
         {
@@ -133,25 +192,14 @@ public sealed class FullMapView : FrameworkElement
     /// <summary>Right-click sets the navigation target (snapping to a marker); right-click on it clears it.</summary>
     private void ToggleWaypoint(Point at)
     {
+        (double x, double y) = ToWorld(at);
         if (cfg.WaypointX is double wx && cfg.WaypointY is double wy && (ToScreen(wx, wy) - at).Length < 14)
-        {
             nav.ClearTarget();
-        }
-        else if (markers.FindNear(ToScreen, at, HitRadius) is MapMarker m)
-        {
+        else if (markers.FindNear(x, y, HitRadius / ppu) is MapMarker m)
             nav.SetTarget(m.X, m.Y);
-        }
         else
-        {
-            (double x, double y) = ToWorld(at);
             nav.SetTarget(x, y);
-        }
-        InvalidateVisual();
     }
-
-    // Badges appear once the map is zoomed in enough for them not to pile up.
-    private bool Badges => ppu > FitPpu * 2.2;
-    private double HitRadius => Badges ? 12 : 8;
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -163,12 +211,16 @@ public sealed class FullMapView : FrameworkElement
             centreY -= (mouse.Y - from.Y) / (SignY * ppu);
             ClampCentre();
             dragFrom = mouse;
+            hovered = null;
+            RequestMap();
+            return;
         }
-        else
+        if (ppu > 0)
         {
-            hovered = markers.FindNear(ToScreen, mouse, HitRadius);
+            (double x, double y) = ToWorld(mouse);
+            hovered = markers.FindNear(x, y, HitRadius / ppu);
         }
-        InvalidateVisual();
+        RequestOverlay(); // the map itself has not changed
     }
 
     protected override void OnMouseUp(MouseButtonEventArgs e)
@@ -181,15 +233,17 @@ public sealed class FullMapView : FrameworkElement
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         mouseInside = false;
-        InvalidateVisual();
+        hovered = null;
+        RequestOverlay();
     }
 
-    protected override void OnRender(DrawingContext dc)
+    // ---- Drawing ----
+
+    private void DrawMap()
     {
         double w = ActualWidth, h = ActualHeight;
-        if (w <= 0 || h <= 0) return;
-        if (ppu <= 0) Fit();
         double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        using DrawingContext dc = mapLayer.RenderOpen();
 
         dc.DrawRectangle(Backdrop, null, new Rect(0, 0, w, h));
         dc.PushClip(new RectangleGeometry(new Rect(0, 0, w, h)));
@@ -198,11 +252,13 @@ public sealed class FullMapView : FrameworkElement
         MapView.DrawSectorGrid(dc, cfg, ToScreen, w, h, dip, labels: true, GridPen);
 
         // Dots for the whole-island view, pictogram badges once zoomed in.
-        markers.Draw(dc, ToScreen, w, h, Badges, 1.1);
+        (double x0, double y0) = ToWorld(new Point(-20, -20));
+        (double x1, double y1) = ToWorld(new Point(w + 20, h + 20));
+        markers.Draw(dc, ToScreen, w, h, Badges, 1.1, (x0, y0, x1, y1));
 
-        if (cfg.WaypointX is double wx0 && cfg.WaypointY is double wy0)
+        if (cfg.WaypointX is double wx && cfg.WaypointY is double wy)
         {
-            Point target = ToScreen(wx0, wy0);
+            Point target = ToScreen(wx, wy);
             if (player.HasFix)
             {
                 Point me = ToScreen(player.PlayerX, player.PlayerY);
@@ -216,26 +272,32 @@ public sealed class FullMapView : FrameworkElement
             MapView.DrawPlayer(dc, ToScreen(player.PlayerX, player.PlayerY), player.Heading, 1.4);
         dc.Pop();
 
-        if (hovered is not null && mouseInside)
-        {
-            FormattedText label = MapView.Text(hovered.Label, 13, Brushes.White, dip);
-            double lx = Math.Clamp(mouse.X, label.Width / 2 + 10, w - label.Width / 2 - 10);
-            MapView.DrawPill(dc, label, lx, Math.Max(14, mouse.Y - 22));
-        }
-
         if (player.HasFix)
         {
             string me = string.Create(CultureInfo.InvariantCulture,
                 $"ВИ: {MapView.SectorCode(cfg, player.PlayerX, player.PlayerY)}  {player.PlayerX / 100:0} / {player.PlayerY / 100:0}");
-            if (player.WaypointLabel is string label2) me += "   ·   ДО ТОЧКИ: " + label2;
+            if (player.WaypointLabel is string toTarget) me += "   ·   ДО ТОЧКИ: " + toTarget;
             MapView.DrawPill(dc, MapView.Text(me, 13, Brushes.White, dip), w / 2, h - 46);
         }
-        if (mouseInside)
+    }
+
+    private void DrawOverlay()
+    {
+        double w = ActualWidth, h = ActualHeight;
+        double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        using DrawingContext dc = overlay.RenderOpen();
+        if (!mouseInside || ppu <= 0) return;
+
+        if (hovered is not null)
         {
-            (double wx, double wy) = ToWorld(mouse);
-            string at = string.Create(CultureInfo.InvariantCulture,
-                $"КУРСОР: {MapView.SectorCode(cfg, wx, wy)}  {wx / 100:0} / {wy / 100:0}");
-            MapView.DrawPill(dc, MapView.Text(at, 13, Brushes.White, dip), w / 2, h - 20);
+            FormattedText label = MapView.Text(hovered.Label, 14, Brushes.White, dip);
+            double x = Math.Clamp(mouse.X, label.Width / 2 + 10, w - label.Width / 2 - 10);
+            MapView.DrawPill(dc, label, x, Math.Max(14, mouse.Y - 24));
         }
+
+        (double wx, double wy) = ToWorld(mouse);
+        string at = string.Create(CultureInfo.InvariantCulture,
+            $"КУРСОР: {MapView.SectorCode(cfg, wx, wy)}  {wx / 100:0} / {wy / 100:0}");
+        MapView.DrawPill(dc, MapView.Text(at, 13, Brushes.White, dip), w / 2, h - 20);
     }
 }
