@@ -32,6 +32,9 @@ public sealed class Tracker : IDisposable
     /// <summary>Raised when the game opens or closes a screen with a mouse pointer.</summary>
     public event Action<bool>? GameUiChanged;
     public bool GameUiOpen { get; private set; }
+    /// <summary>Raised when the game's window becomes or stops being the foreground one.</summary>
+    public event Action<bool>? FocusChanged;
+    public bool GameFocused { get; private set; }
     public TrackerStatus Status { get; private set; } = TrackerStatus.WaitingForGame;
 
     public Tracker(Config cfg, HwndSource source)
@@ -66,6 +69,11 @@ public sealed class Tracker : IDisposable
     private void Tick()
     {
         bool focused = IsGameFocused();
+        if (focused != GameFocused)
+        {
+            GameFocused = focused;
+            FocusChanged?.Invoke(focused);
+        }
 
         // The game only shows a mouse pointer in its inventory, map and menus.
         bool inGameUi = focused && Native.IsCursorVisible();

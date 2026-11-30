@@ -100,12 +100,21 @@ public sealed class MainWindow : Window
         tracker.GameUiChanged += open =>
         {
             UpdateViewVisibility();
-            if (!open) HideFullMap(); // the game closed its map screen, by whatever means
+            Log.Write(cfg, $"game ui {(open ? "open" : "closed")}");
+        };
+        // The pointer vanishing is no reason to take the full map away: it does so at times with
+        // the game's map still open. The map leaves on the map key, Esc or Tab, or with the game itself.
+        tracker.FocusChanged += focused =>
+        {
+            Log.Write(cfg, $"game {(focused ? "in front" : "not in front")}");
+            if (!focused) HideFullMap();
         };
         tracker.KeyPressed += OnGameKey;
         view.EditMode = !cfg.Locked;
 
         CreateTray();
+        // Pay for the full map's first appearance now, not at the first press of the map key.
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, fullMap.Prepare);
         services.Updater.Changed += OnUpdaterChanged;
         if (cfg.AutoCheckUpdates && Updater.IsValidRepo(services.Updater.Repo)) _ = services.Updater.CheckAsync();
     }
@@ -286,6 +295,8 @@ public sealed class MainWindow : Window
     private void OnGameKey(int vk)
     {
         if (!cfg.FullMapEnabled) return;
+        if (vk == cfg.MapKeyVk || vk == Native.VK_ESCAPE || vk == Native.VK_TAB)
+            Log.Write(cfg, $"key 0x{vk:X2}, map shown={fullMap.IsShown}, locked={cfg.Locked}, game ui={tracker?.GameUiOpen}");
         if (vk == cfg.MapKeyVk)
         {
             if (fullMap.IsShown) HideFullMap();
@@ -308,6 +319,7 @@ public sealed class MainWindow : Window
         fullMapCheck.Tick += (_, _) =>
         {
             fullMapCheck?.Stop();
+            Log.Write(cfg, $"check after opening: game ui={tracker?.GameUiOpen}");
             if (tracker is not { GameUiOpen: true }) HideFullMap();
         };
         fullMapCheck.Start();

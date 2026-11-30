@@ -32,7 +32,7 @@ public sealed class FullMapView : FrameworkElement
     private bool mouseInside;
     private MapMarker? hovered;
     private UserMarker? hoveredOwn;
-    private bool seeThrough, wasAtFit;
+    private bool seeThrough, wasAtFit = true;
 
     /// <summary>Right-click on the map: where, the world point to act on (snapped to a marker), and the user's marker there.</summary>
     public event Action<Point, double, double, UserMarker?>? MenuRequested;
@@ -82,7 +82,20 @@ public sealed class FullMapView : FrameworkElement
 
     protected override int VisualChildrenCount => 2;
     protected override Visual GetVisualChild(int index) => index == 0 ? mapLayer : overlay;
-    protected override void OnRenderSizeChanged(SizeChangedInfo info) => RequestMap();
+    protected override void OnRenderSizeChanged(SizeChangedInfo info)
+    {
+        // A fitted view stays fitted to the new size; a zoomed one keeps its zoom as far as it still covers the window.
+        if (ppu > 0)
+        {
+            if (wasAtFit) FitView();
+            else
+            {
+                ppu = Math.Max(ppu, FitPpu);
+                ClampCentre();
+            }
+        }
+        RequestMap();
+    }
 
     // ---- Redraw scheduling: any number of requests within a frame become one redraw ----
 

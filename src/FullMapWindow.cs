@@ -212,14 +212,34 @@ public sealed class FullMapWindow : Window
         PlacePanels();
     }
 
+    /// <summary>
+    /// Creates the windows and lets each draw once, out of sight. With the game in front this first
+    /// time can take many seconds, so it is done when the program starts rather than at the first
+    /// press of the map key, where it would look like the map not opening.
+    /// </summary>
+    public void Prepare()
+    {
+        if (hwnd != IntPtr.Zero) return;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        hwnd = Quiet(this);
+        long first = watch.ElapsedMilliseconds;
+        glassHwnd = Quiet(glass);
+        long second = watch.ElapsedMilliseconds;
+
+        // Far off any screen; the see-through one has nothing in it yet and shows nothing anyway.
+        Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, -32000, -32000, 200, 200, Native.SWP_NOACTIVATE);
+        Native.SetWindowPos(glassHwnd, Native.HWND_TOPMOST, -32000, -32000, 200, 200, Native.SWP_NOACTIVATE);
+        Show();
+        glass.Show();
+        Hide();
+        glass.Hide();
+        Log.Write(cfg, $"prepare: opaque handle {first} ms, see-through handle {second - first} ms, first show {watch.ElapsedMilliseconds - second} ms");
+    }
+
     /// <summary>Shows the map exactly over the given window's map square (normally the game's).</summary>
     public void ShowOver(IntPtr target)
     {
-        if (hwnd == IntPtr.Zero)
-        {
-            hwnd = Quiet(this);
-            glassHwnd = Quiet(glass);
-        }
+        Prepare();
 
         // The game draws its map as a square as tall as the window, centred horizontally
         // (x 420..1500 at 1920x1080). Cover exactly that. Sized in physical pixels straight
@@ -230,16 +250,22 @@ public sealed class FullMapWindow : Window
         bool wasFitted = View.AtFit;
         IsShown = true;
         UpdateHost();
-        PlacePanels();
         // Once the size has been laid out: a fitted view is fitted to it, a zoomed one only kept inside it.
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, wasFitted ? View.Fit : View.KeepView);
     }
+
+    /// <summary>For the self-check: which of the windows are on screen.</summary>
+    internal string DebugState() =>
+        $"shown={IsShown} opaque={IsVisible} glass={glass.IsVisible} seeThrough={View.SeeThrough} atFit={View.AtFit} "
+        + $"markers={markersPanel.IsVisible} menu={menuPanel.IsVisible} cfg={cfg.ShowMarkersPanel}/{cfg.ShowMenuPanel} "
+        + $"game={game.Left},{game.Top},{game.Right},{game.Bottom}";
 
     /// <summary>Takes the map and its panels off the screen.</summary>
     public void HideMap()
     {
         if (!IsShown) return;
         IsShown = false;
+        Log.Write(cfg, "hide map");
         CloseMenu();
         Hide();
         glass.Hide();
@@ -260,13 +286,20 @@ public sealed class FullMapWindow : Window
         }
         if (View.SeeThrough != through) View.SeeThrough = through;
 
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         to.Show();
+        long shown = watch.ElapsedMilliseconds;
         if (game.Right > game.Left)
         {
             (int x, int y, int side) = Square();
             Native.SetWindowPos(through ? glassHwnd : hwnd, Native.HWND_TOPMOST, x, y, side, side, Native.SWP_NOACTIVATE);
         }
+        long placed = watch.ElapsedMilliseconds;
         from.Hide();
+        Log.Write(cfg, $"host timing: through={through} show={shown} ms, place={placed - shown} ms, hide other={watch.ElapsedMilliseconds - placed} ms");
+        // The map has just been raised to the very top; the panels go back above it.
+        PlacePanels();
+        Log.Write(cfg, "host: " + DebugState());
     }
 
     private (int X, int Y, int Side) Square()
@@ -311,10 +344,12 @@ public sealed class FullMapWindow : Window
         int width = free >= least ? Math.Min(free, wanted) : Math.Min(least, side / 2);
         int top = y + (int)(34 * dpi), height = side - (int)(34 * dpi);
 
+        Log.Write(cfg, $"panels: dpi={dpi} square={x},{y},{side} free={free} width={width} beside={free >= least}");
         if (cfg.ShowMarkersPanel) markersPanel.ShowAt(free >= least ? x - width : x, free >= least ? y : top, width, free >= least ? side : height);
         else markersPanel.Hide();
         if (cfg.ShowMenuPanel) menuPanel.ShowAt(free >= least ? x + side : x + side - width, free >= least ? y : top, width, free >= least ? side : height);
         else menuPanel.Hide();
+        Log.Write(cfg, "panels: placed");
     }
 }
 

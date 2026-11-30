@@ -23,6 +23,7 @@ public static class Program
         if (args.Length >= 3 && args[0] == "--snapshot-panel") return SnapshotPanel(args);
         if (args.Length >= 2 && args[0] == "--bench") return Bench(args);
         if (args.Length >= 2 && args[0] == "--make-icon") return MakeIcon(args[1]);
+        if (args.Length >= 2 && args[0] == "--show-full") return ShowFullTest(args[1]);
         if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
         if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
@@ -273,6 +274,37 @@ public static class Program
                 $"zoom x{zoom}: {watch.Elapsed.TotalMilliseconds / frames:0.00} ms per full redraw, all {s.Markers.Count} markers enabled"));
         }
         File.WriteAllText(args[1], sb.ToString());
+        return 0;
+    }
+
+    /// <summary>--show-full log.txt : opens the full map over the foreground window for a moment and reports which windows are up.</summary>
+    private static int ShowFullTest(string log)
+    {
+        var report = new StringBuilder();
+        try
+        {
+            Services s = MakeServices(Config.Load(), out MapLayers layers);
+            var window = new FullMapWindow(s, layers);
+            window.ShowOver(Native.GetForegroundWindow());
+            report.AppendLine("at once:  " + window.DebugState());
+            Pump(1.5);
+            report.AppendLine("settled:  " + window.DebugState());
+            window.View.ZoomAtPlayer(4);
+            Pump(1);
+            report.AppendLine("zoomed:   " + window.DebugState());
+            window.HideMap();
+            report.AppendLine("hidden:   " + window.DebugState());
+            window.ShowOver(Native.GetForegroundWindow());
+            Pump(1);
+            report.AppendLine("reopened: " + window.DebugState());
+            window.HideMap();
+            window.Close();
+        }
+        catch (Exception e)
+        {
+            report.AppendLine(e.ToString());
+        }
+        File.WriteAllText(log, report.ToString());
         return 0;
     }
 
