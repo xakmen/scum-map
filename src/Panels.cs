@@ -1,0 +1,532 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+
+namespace ScumMap;
+
+internal static class PanelParts
+{
+    public static Image Badge(MarkerCategory category, double size = 18) =>
+        new() { Source = new DrawingImage(category.Badge), Width = size, Height = size };
+
+    public static ScrollViewer Scroll(UIElement content) => new()
+    {
+        VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, // the wheel scrolls; a Windows scrollbar would break the look
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        Focusable = false,
+        Content = content,
+    };
+
+    public static TextBlock SubHeader(string text)
+    {
+        TextBlock label = Ui.Label(text.ToUpperInvariant(), 14, Ui.Accent, bold: true);
+        label.Margin = new Thickness(8, 12, 8, 2);
+        return label;
+    }
+
+    public static string KeyName(int vk) => vk switch
+    {
+        0x6F => "NumPad /",
+        0x6A => "NumPad *",
+        0x6D => "NumPad -",
+        0x6B => "NumPad +",
+        >= 0x60 and <= 0x69 => "NumPad " + (vk - 0x60),
+        _ => KeyInterop.KeyFromVirtualKey(vk).ToString(),
+    };
+}
+
+/// <summary>Left panel of the full map: which marker categories are shown.</summary>
+public sealed class MarkersPanel : DockPanel
+{
+    private readonly MarkerStore markers;
+    private readonly List<(CheckRow Row, MarkerCategory Category)> rows = new();
+    private readonly List<(Border Tick, TextBlock Count, List<MarkerCategory> Group)> sections = new();
+
+    public MarkersPanel(MarkerStore markers)
+    {
+        this.markers = markers;
+        LastChildFill = true;
+
+        Border header = Ui.Header($"Мітки · {markers.Count}");
+        SetDock(header, Dock.Top);
+        Children.Add(header);
+
+        var buttons = new UniformGridRow(
+            Ui.Button("Усі", () => SetAll(true)),
+            Ui.Button("Жодної", () => SetAll(false)));
+        buttons.Margin = new Thickness(8, 8, 8, 6);
+        SetDock(buttons, Dock.Top);
+        Children.Add(buttons);
+
+        var list = new StackPanel { Margin = new Thickness(8, 0, 8, 8) };
+        foreach (IGrouping<string, MarkerCategory> section in markers.Categories.GroupBy(c => c.Section))
+            list.Children.Add(BuildSection(section.Key, section.ToList()));
+        Children.Add(PanelParts.Scroll(list));
+
+        markers.Changed += Sync;
+        Sync();
+    }
+
+    private UIElement BuildSection(string name, List<MarkerCategory> group)
+    {
+        var body = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 4) };
+        foreach (MarkerCategory category in group)
+        {
+            var row = new CheckRow(category.Name, category.Enabled,
+                on => markers.SetEnabled(new[] { category }, on),
+                PanelParts.Badge(category), category.Count.ToString(CultureInfo.InvariantCulture), size: 14);
+            rows.Add((row, category));
+            body.Children.Add(row);
+        }
+
+        // The tick switches the whole section; the rest of the bar folds it open or shut.
+        var tick = new Border
+        {
+            Width = 14, Height = 14, BorderThickness = new Thickness(1.5), Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand,
+        };
+        tick.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            markers.SetEnabled(group, !group.All(c => c.Enabled));
+        };
+        TextBlock count = Ui.Label("", 13, Ui.Dim);
+        count.Margin = new Thickness(8, 0, 6, 0);
+        TextBlock arrow = Ui.Label("▸", 14, Ui.Dim);
+
+        var bar = new DockPanel();
+        DockPanel.SetDock(tick, Dock.Left);
+        DockPanel.SetDock(arrow, Dock.Right);
+        DockPanel.SetDock(count, Dock.Right);
+        bar.Children.Add(tick);
+        bar.Children.Add(arrow);
+        bar.Children.Add(count);
+        bar.Children.Add(Ui.Label(name.ToUpperInvariant(), 15, bold: true));
+
+        var head = new Border
+        {
+            Background = Ui.Cell, BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 3, 0, 0), Child = bar, Cursor = Cursors.Hand,
+        };
+        head.MouseEnter += (_, _) => head.Background = Ui.CellHover;
+        head.MouseLeave += (_, _) => head.Background = Ui.Cell;
+        head.MouseLeftButtonUp += (_, _) =>
+        {
+            bool open = body.Visibility != Visibility.Visible;
+            body.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            arrow.Text = open ? "▾" : "▸";
+        };
+        sections.Add((tick, count, group));
+
+        var block = new StackPanel();
+        block.Children.Add(head);
+        block.Children.Add(body);
+        return block;
+    }
+
+    private void SetAll(bool on) => markers.SetEnabled(markers.Categories, on);
+
+    private void Sync()
+    {
+        foreach ((CheckRow row, MarkerCategory category) in rows) row.Value = category.Enabled;
+        foreach ((Border tick, TextBlock count, List<MarkerCategory> group) in sections)
+        {
+            int on = group.Count(c => c.Enabled);
+            count.Text = $"{on}/{group.Count}";
+            // Full, partly or empty.
+            tick.Background = on == group.Count ? Ui.Accent : on > 0 ? Ui.Dim : Brushes.Transparent;
+            tick.BorderBrush = on == group.Count ? Ui.Accent : Ui.Dim;
+        }
+    }
+}
+
+/// <summary>Children laid out in one row of equal widths, with a small gap.</summary>
+public sealed class UniformGridRow : System.Windows.Controls.Primitives.UniformGrid
+{
+    public UniformGridRow(params FrameworkElement[] children)
+    {
+        Rows = 1;
+        for (int i = 0; i < children.Length; i++)
+        {
+            children[i].Margin = new Thickness(i == 0 ? 0 : 3, 0, i == children.Length - 1 ? 0 : 3, 0);
+            Children.Add(children[i]);
+        }
+    }
+}
+
+/// <summary>Navigation: travel mode, the two ends of the route, its length and what lies nearby.</summary>
+public sealed class NavPanel : StackPanel
+{
+    private readonly Services s;
+    private readonly Segmented mode;
+    private readonly TextBlock fromCode, fromCoords, toCode, toCoords, bigTime, bigDistance, hint;
+    private readonly Border clear, summary;
+    private readonly Grid bar;
+    private readonly StackPanel legend, nearest;
+    private DateTime lastNearest = DateTime.MinValue;
+
+    public NavPanel(Services s)
+    {
+        this.s = s;
+        Margin = new Thickness(8);
+
+        mode = new Segmented(new[] { ("vehicle", "🚗  На машині"), ("walk", "🚶  Пішки") }, s.Cfg.NavMode, s.Nav.SetMode);
+        Children.Add(mode);
+
+        (Border fromCard, fromCode, fromCoords) = EndCard("A", Ui.Make(0xFF, 0x2F, 0x80, 0xFF), null);
+        clear = Ui.Button("✕", s.Nav.ClearTarget, size: 13);
+        clear.Padding = new Thickness(8, 2, 8, 2);
+        (Border toCard, toCode, toCoords) = EndCard("B", Ui.Bad, clear);
+        fromCard.Margin = new Thickness(0, 8, 0, 0);
+        toCard.Margin = new Thickness(0, 3, 0, 0);
+        Children.Add(fromCard);
+        Children.Add(toCard);
+
+        hint = Ui.Label("Права кнопка миші на карті ставить точку призначення. По мітці — рівно на неї.", 13, Ui.Dim);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        hint.Margin = new Thickness(2, 6, 2, 0);
+        Children.Add(hint);
+
+        bigTime = Ui.Label("", 34, Ui.Text, bold: true);
+        bigDistance = Ui.Label("", 19, Ui.Dim);
+        bigDistance.Margin = new Thickness(10, 0, 0, 5);
+        bigDistance.VerticalAlignment = VerticalAlignment.Bottom;
+        var big = new StackPanel { Orientation = Orientation.Horizontal };
+        big.Children.Add(bigTime);
+        big.Children.Add(bigDistance);
+
+        bar = new Grid { Height = 7, Margin = new Thickness(0, 4, 0, 6) };
+        legend = new StackPanel { Orientation = Orientation.Horizontal };
+        var summaryBody = new StackPanel();
+        summaryBody.Children.Add(big);
+        summaryBody.Children.Add(bar);
+        summaryBody.Children.Add(legend);
+        summary = new Border
+        {
+            Background = Ui.Cell, BorderBrush = Ui.Line, BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 6, 12, 10), Margin = new Thickness(0, 8, 0, 0), Child = summaryBody,
+        };
+        Children.Add(summary);
+
+        Children.Add(PanelParts.SubHeader("Найближчі мітки"));
+        nearest = new StackPanel();
+        Children.Add(nearest);
+
+        s.Nav.Changed += Refresh;
+        s.Markers.Changed += () => { lastNearest = DateTime.MinValue; Refresh(); };
+        s.Player.PlayerMoved += RefreshThrottled;
+        Refresh();
+    }
+
+    private static (Border Card, TextBlock Code, TextBlock Coords) EndCard(string letter, Brush color, UIElement? right)
+    {
+        TextBlock mark = Ui.Label(letter, 14, Brushes.White, bold: true);
+        mark.HorizontalAlignment = HorizontalAlignment.Center;
+        var dot = new Grid { Width = 24, Height = 24, Margin = new Thickness(0, 0, 10, 0) };
+        dot.Children.Add(new Ellipse { Fill = color });
+        dot.Children.Add(mark);
+
+        TextBlock code = Ui.Label("", 17, bold: true);
+        TextBlock coords = Ui.Label("", 13, Ui.Dim);
+        var text = new StackPanel();
+        text.Children.Add(code);
+        text.Children.Add(coords);
+
+        var row = new DockPanel();
+        DockPanel.SetDock(dot, Dock.Left);
+        row.Children.Add(dot);
+        if (right is FrameworkElement element)
+        {
+            element.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(element, Dock.Right);
+            row.Children.Add(element);
+        }
+        row.Children.Add(text);
+        var card = new Border
+        {
+            Background = Ui.Cell, BorderBrush = Ui.Line, BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 5, 8, 5), Child = row,
+        };
+        return (card, code, coords);
+    }
+
+    private DateTime lastRefresh = DateTime.MinValue;
+
+    private void RefreshThrottled()
+    {
+        if (!IsVisible || (DateTime.UtcNow - lastRefresh).TotalSeconds < 1) return;
+        Refresh();
+    }
+
+    private static string Coords(double x, double y) =>
+        string.Create(CultureInfo.InvariantCulture, $"X {x:0} · Y {y:0}");
+
+    public void Refresh()
+    {
+        lastRefresh = DateTime.UtcNow;
+        Config cfg = s.Cfg;
+        mode.Selected = cfg.NavMode;
+
+        if (s.Player.HasFix)
+        {
+            fromCode.Text = "ВИ · " + MapView.SectorCode(cfg, s.Player.PlayerX, s.Player.PlayerY);
+            fromCoords.Text = Coords(s.Player.PlayerX, s.Player.PlayerY);
+        }
+        else
+        {
+            fromCode.Text = "ВИ";
+            fromCoords.Text = "чекаю координати з гри";
+        }
+
+        bool hasTarget = cfg.WaypointX is double && cfg.WaypointY is double;
+        clear.Visibility = hasTarget ? Visibility.Visible : Visibility.Collapsed;
+        hint.Visibility = hasTarget ? Visibility.Collapsed : Visibility.Visible;
+        if (hasTarget)
+        {
+            toCode.Text = MapView.SectorCode(cfg, cfg.WaypointX!.Value, cfg.WaypointY!.Value);
+            toCoords.Text = Coords(cfg.WaypointX.Value, cfg.WaypointY.Value);
+        }
+        else
+        {
+            toCode.Text = "ТОЧКУ НЕ ЗАДАНО";
+            toCoords.Text = "";
+        }
+
+        RefreshSummary();
+        if ((DateTime.UtcNow - lastNearest).TotalSeconds >= 3) RefreshNearest();
+    }
+
+    private void RefreshSummary()
+    {
+        if (s.Nav.Remaining is not (double metres, double seconds))
+        {
+            summary.Visibility = Visibility.Collapsed;
+            return;
+        }
+        summary.Visibility = Visibility.Visible;
+        bigTime.Text = Navigator.FormatTime(seconds);
+        bigDistance.Text = MapView.FormatDistance(metres);
+
+        var parts = new List<(string Name, double Metres, Brush Color)>();
+        Route? route = s.Nav.IsWalk ? null : s.Nav.Route;
+        if (route is null)
+        {
+            string name = s.Nav.IsWalk ? "Напряму" : s.Nav.Calculating ? "Рахую маршрут…" : "Напряму";
+            parts.Add((name, metres, Ui.OffRoad));
+        }
+        else
+        {
+            parts.Add(("Асфальт", route.MetresByKind[RoadGrid.Paved], Ui.Paved));
+            parts.Add(("Ґрунтовка", route.MetresByKind[RoadGrid.Dirt], Ui.Dirt));
+            parts.Add(("Бездоріжжя", route.MetresByKind[RoadGrid.Land] + route.MetresByKind[RoadGrid.Water], Ui.OffRoad));
+            parts.RemoveAll(p => p.Metres < 1);
+        }
+
+        bar.Children.Clear();
+        bar.ColumnDefinitions.Clear();
+        legend.Children.Clear();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(parts[i].Metres, 1), GridUnitType.Star) });
+            var piece = new Border { Background = parts[i].Color, Margin = new Thickness(i == 0 ? 0 : 2, 0, 0, 0) };
+            Grid.SetColumn(piece, i);
+            bar.Children.Add(piece);
+
+            var item = new StackPanel { Margin = new Thickness(0, 0, 18, 0) };
+            item.Children.Add(new Border { Height = 2, Background = parts[i].Color, Margin = new Thickness(0, 0, 0, 3) });
+            item.Children.Add(Ui.Label(parts[i].Name, 13, Ui.Dim));
+            item.Children.Add(Ui.Label(MapView.FormatDistance(parts[i].Metres), 15, bold: true));
+            legend.Children.Add(item);
+        }
+    }
+
+    private void RefreshNearest()
+    {
+        lastNearest = DateTime.UtcNow;
+        nearest.Children.Clear();
+        if (!s.Player.HasFix)
+        {
+            nearest.Children.Add(Ui.Label("З'являться, коли гра передасть координати.", 13, Ui.Dim));
+            return;
+        }
+        foreach ((MapMarker marker, double metres) in s.Markers.Nearest(s.Player.PlayerX, s.Player.PlayerY, 12))
+        {
+            TextBlock distance = Ui.Label(MapView.FormatDistance(metres), 13, Ui.Accent, bold: true);
+            distance.Margin = new Thickness(8, 0, 0, 0);
+            Image badge = PanelParts.Badge(marker.Category);
+            badge.Margin = new Thickness(0, 0, 8, 0);
+
+            var row = new DockPanel();
+            DockPanel.SetDock(badge, Dock.Left);
+            DockPanel.SetDock(distance, Dock.Right);
+            row.Children.Add(badge);
+            row.Children.Add(distance);
+            row.Children.Add(Ui.Label(marker.Title ?? marker.Category.Name, 14));
+
+            var item = new Border { Padding = new Thickness(8, 3, 8, 3), Background = Brushes.Transparent, Child = row, Cursor = Cursors.Hand };
+            item.MouseEnter += (_, _) => item.Background = Ui.CellHover;
+            item.MouseLeave += (_, _) => item.Background = Brushes.Transparent;
+            item.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                s.Nav.SetTarget(marker.X, marker.Y);
+            };
+            nearest.Children.Add(item);
+        }
+    }
+}
+
+/// <summary>Every setting that is worth changing without opening config.json.</summary>
+public sealed class SettingsPanel : StackPanel
+{
+    private readonly Services s;
+    private readonly TextBlock updateStatus;
+    private readonly Border updateButton;
+
+    public SettingsPanel(Services s)
+    {
+        this.s = s;
+        Config cfg = s.Cfg;
+        Margin = new Thickness(0, 0, 0, 12);
+
+        Children.Add(PanelParts.SubHeader("Мінікарта"));
+        Children.Add(new SliderRow("Розмір", 180, 600, cfg.WindowSize, 10, v => $"{v:0} px", v => Set(() => cfg.WindowSize = v)));
+        Children.Add(new SliderRow("Непрозорість", 0.3, 1, cfg.Opacity, 0.05, v => $"{v * 100:0}%", v => Set(() => cfg.Opacity = v)));
+        Children.Add(new SliderRow("Огляд", 200, 5000, cfg.ViewMeters, 50, v => $"{v:0} м", v => Set(() => cfg.ViewMeters = v)));
+        Children.Add(new CheckRow("Кругла", cfg.Round, on => Set(() => cfg.Round = on)));
+        Children.Add(new CheckRow("Показувати мітки", cfg.MarkersOnMinimap, on => Set(() => cfg.MarkersOnMinimap = on)));
+        Children.Add(new CheckRow("Ховати в інвентарі та меню гри", cfg.HideWhenCursorVisible, on => Set(() => cfg.HideWhenCursorVisible = on)));
+        Border move = Ui.Button("Пересунути мінікарту", () => s.MoveMinimap());
+        move.Margin = new Thickness(8, 6, 8, 0);
+        Children.Add(move);
+
+        Children.Add(PanelParts.SubHeader("Відстеження"));
+        Children.Add(new SliderRow("Опитування координат", 150, 1000, cfg.IntervalMs, 50, v => $"{v:0} мс", v => Set(() => cfg.IntervalMs = (int)v)));
+        Children.Add(KeyRow("Копіювання координат у SCUM", () => cfg.CopyKeyVk, vk => cfg.CopyKeyVk = vk));
+        Children.Add(KeyRow("Карта у SCUM", () => cfg.MapKeyVk, vk => cfg.MapKeyVk = vk));
+        Children.Add(KeyRow("Чат у SCUM", () => cfg.ChatKeyVk, vk => cfg.ChatKeyVk = vk));
+        Children.Add(new CheckRow("Замінювати ігрову карту своєю", cfg.FullMapEnabled, on => Set(() => cfg.FullMapEnabled = on)));
+
+        Children.Add(PanelParts.SubHeader("Швидкість для маршруту"));
+        Children.Add(new SliderRow("Асфальт", 20, 120, cfg.SpeedPavedKmh, 5, v => $"{v:0} км/год", v => Set(() => cfg.SpeedPavedKmh = v)));
+        Children.Add(new SliderRow("Ґрунтовка", 10, 90, cfg.SpeedDirtKmh, 5, v => $"{v:0} км/год", v => Set(() => cfg.SpeedDirtKmh = v)));
+        Children.Add(new SliderRow("Бездоріжжя", 3, 40, cfg.SpeedOffRoadKmh, 1, v => $"{v:0} км/год", v => Set(() => cfg.SpeedOffRoadKmh = v)));
+        Children.Add(new SliderRow("Пішки", 3, 15, cfg.SpeedWalkKmh, 1, v => $"{v:0} км/год", v => Set(() => cfg.SpeedWalkKmh = v)));
+
+        Children.Add(PanelParts.SubHeader("Оновлення"));
+        TextBlock version = Ui.Label($"Версія {Updater.Current}", 14, Ui.Dim);
+        version.Margin = new Thickness(8, 0, 8, 0);
+        Children.Add(version);
+        updateStatus = Ui.Label("", 14);
+        updateStatus.Margin = new Thickness(8, 2, 8, 4);
+        updateStatus.TextWrapping = TextWrapping.Wrap;
+        updateStatus.TextTrimming = TextTrimming.None;
+        Children.Add(updateStatus);
+        Children.Add(new CheckRow("Перевіряти під час запуску", cfg.AutoCheckUpdates, on => Set(() => cfg.AutoCheckUpdates = on)));
+        Border check = Ui.Button("Перевірити оновлення", () => _ = s.Updater.CheckAsync());
+        check.Margin = new Thickness(8, 6, 8, 0);
+        Children.Add(check);
+        updateButton = Ui.Button("Оновити", Install, accent: true);
+        updateButton.Margin = new Thickness(8, 6, 8, 0);
+        Children.Add(updateButton);
+
+        Children.Add(PanelParts.SubHeader("Клавіші"));
+        foreach (string line in new[]
+        {
+            "Ctrl+Alt+M — показати / сховати мінікарту",
+            "Ctrl+Alt+L — пересунути мінікарту",
+            "Ctrl+Alt+PgUp / PgDn — масштаб мінікарти",
+            "На карті: ліва кнопка — рух, колесо — масштаб,",
+            "права — точка призначення, середня — до себе",
+        })
+        {
+            TextBlock text = Ui.Label(line, 13, Ui.Dim);
+            text.Margin = new Thickness(8, 1, 8, 1);
+            Children.Add(text);
+        }
+
+        s.Updater.Changed += SyncUpdate;
+        SyncUpdate();
+    }
+
+    private void Set(Action change)
+    {
+        change();
+        s.SettingsChanged();
+    }
+
+    private async void Install()
+    {
+        if (await s.Updater.DownloadAndApplyAsync()) s.Quit();
+    }
+
+    private void SyncUpdate()
+    {
+        updateStatus.Text = s.Updater.Status.Length > 0 ? s.Updater.Status
+            : Updater.IsValidRepo(s.Updater.Repo) ? "Ще не перевіряв" : "Репозиторій оновлень не задано";
+        updateButton.Visibility = s.Updater.UpdateAvailable && !s.Updater.Busy ? Visibility.Visible : Visibility.Collapsed;
+        if (s.Updater.Latest is not null && updateButton.Child is TextBlock label)
+            label.Text = $"ОНОВИТИ ДО {s.Updater.Latest}";
+    }
+
+    /// <summary>A key binding: click the button, then press the key.</summary>
+    private UIElement KeyRow(string label, Func<int> get, Action<int> set)
+    {
+        Border? button = null;
+        button = Ui.Button(PanelParts.KeyName(get()), () =>
+        {
+            ((TextBlock)button!.Child).Text = "НАТИСНІТЬ КЛАВІШУ…";
+            s.CaptureKey(vk =>
+            {
+                if (vk != 0x1B) set(vk); // Esc cancels
+                ((TextBlock)button.Child).Text = PanelParts.KeyName(get()).ToUpperInvariant();
+                s.SettingsChanged();
+            });
+        }, size: 13);
+        button.Padding = new Thickness(8, 2, 8, 2);
+        button.MinWidth = 96;
+
+        var row = new DockPanel { Margin = new Thickness(8, 3, 8, 3) };
+        DockPanel.SetDock(button, Dock.Right);
+        row.Children.Add(button);
+        row.Children.Add(Ui.Label(label, 14));
+        return row;
+    }
+}
+
+/// <summary>Right panel of the full map: navigation and settings behind two tabs.</summary>
+public sealed class MenuPanel : DockPanel
+{
+    public MenuPanel(Services s)
+    {
+        LastChildFill = true;
+        var nav = new NavPanel(s);
+        var settings = new SettingsPanel(s) { Visibility = Visibility.Collapsed };
+        var pages = new Grid();
+        pages.Children.Add(nav);
+        pages.Children.Add(settings);
+
+        Border header = Ui.Header("Навігатор");
+        var tabs = new Segmented(new[] { ("nav", "Навігація"), ("settings", "Налаштування") }, "nav", key =>
+        {
+            nav.Visibility = key == "nav" ? Visibility.Visible : Visibility.Collapsed;
+            settings.Visibility = key == "settings" ? Visibility.Visible : Visibility.Collapsed;
+            ((TextBlock)((Grid)header.Child).Children[0]).Text = key == "nav" ? "НАВІГАТОР" : "НАЛАШТУВАННЯ";
+            if (key == "nav") nav.Refresh();
+        });
+        tabs.Margin = new Thickness(8, 8, 8, 0);
+
+        SetDock(header, Dock.Top);
+        SetDock(tabs, Dock.Top);
+        Children.Add(header);
+        Children.Add(tabs);
+        Children.Add(PanelParts.Scroll(pages));
+    }
+}

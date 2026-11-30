@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>ScumMap</RootNamespace>
+    <AssemblyName>ScumMap</AssemblyName>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- Bump this for every release; the release tag must be "v" + this number. -->
+    <Version>0.1.0</Version>
+    <!-- GitHub repository the program updates itself from. -->
+    <UpdateRepo>xakmen/scum-map</UpdateRepo>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="UpdateRepo" Value="$(UpdateRepo)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="map.jpg" Condition="Exists('map.jpg')" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="tiles\**\*.webp" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="data\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="data\*.bin" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

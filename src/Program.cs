@@ -1,0 +1,258 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+namespace ScumMap;
+
+public static class Program
+{
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        // Developer checks that need neither the game nor a visible window.
+        if (args.Length >= 2 && args[0] == "--selftest") return SelfTest(args[1]);
+        if (args.Length >= 5 && args[0] == "--snapshot") return Snapshot(args);
+        if (args.Length >= 3 && args[0] == "--snapshot-panel") return SnapshotPanel(args);
+        if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
+        if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
+        if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
+        if (args.Length >= 3 && args[0] == "--check-update") return CheckUpdateTest(args);
+
+        using var single = new Mutex(initiallyOwned: true, "ScumMap.SingleInstance", out bool isFirst);
+        if (!isFirst) return 0;
+
+        Config cfg = Config.Load();
+        if (!File.Exists(Config.FilePath)) cfg.Save(); // write the defaults so they can be edited
+
+        var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+        return app.Run(new MainWindow(cfg));
+    }
+
+    /// <summary>Parses sample clipboard strings and checks a few pure functions; writes the results to a file.</summary>
+    private static int SelfTest(string outPath)
+    {
+        (string Text, bool Ok, double X, double Y, double? Yaw)[] cases =
+        {
+            // Real sample copied from the game.
+            ("{X=249461.734 Y=599938.812 Z=20697.844|P=344.329193 Y=124.945000 R=0.000000}", true, 249461.734, 599938.812, 124.945),
+            ("{X=163085.000 Y=-274347.500 Z=19286.000|P=0.000000 Y=91.500000 R=0.000000}", true, 163085, -274347.5, 91.5),
+            ("X=163085.000 Y=-274347.500 Z=19286.000", true, 163085, -274347.5, null),
+            ("#Teleport 163085.000 -274347.500 19286.000", true, 163085, -274347.5, null),
+            ("#Teleport 163085 -274347.5 19286 45", true, 163085, -274347.5, 45),
+            ("163085.0, -274347.5, 19286.0", true, 163085, -274347.5, null),
+            ("hello world", false, 0, 0, null),
+            ("call me on 555 123 4567 tomorrow", false, 0, 0, null),
+            ("", false, 0, 0, null),
+        };
+
+        var sb = new StringBuilder();
+        int failed = 0;
+        void Check(string what, bool pass)
+        {
+            if (!pass) failed++;
+            sb.AppendLine($"{(pass ? "PASS" : "FAIL")}  {what}");
+        }
+
+        foreach (var c in cases)
+        {
+            bool ok = LocationParser.TryParse(c.Text, out Location loc);
+            Check($"parse \"{c.Text}\"", ok == c.Ok && (!ok || (loc.X == c.X && loc.Y == c.Y && loc.Yaw == c.Yaw)));
+        }
+
+        var cfg = new Config();
+        // The two ends of a route on the reference site, with the sector codes it shows for them.
+        Check("sector code A2K8", MapView.SectorCode(cfg, -109043, -337618) == "A2K8");
+        Check("sector code B1K1", MapView.SectorCode(cfg, -306511, -213950) == "B1K1");
+        Check("sector outside the map", MapView.SectorCode(cfg, 9e6, 0) == "--");
+
+        Check("tag v1.2.3", Updater.ParseTag("v1.2.3") == new Version(1, 2, 3));
+        Check("tag 0.4", Updater.ParseTag("0.4") == new Version(0, 4, 0));
+        Check("tag nightly", Updater.ParseTag("nightly") is null);
+        Check("newer tag wins", Updater.ParseTag("v0.10.0") > Updater.ParseTag("v0.9.9"));
+        Check("repo accepted", Updater.IsValidRepo("owner/name-1.x"));
+        Check("repo with path rejected", !Updater.IsValidRepo("owner/name/../x"));
+        Check("repo empty rejected", !Updater.IsValidRepo(""));
+
+        sb.AppendLine(failed == 0 ? "ALL PASS" : $"{failed} FAILED");
+        File.WriteAllText(outPath, sb.ToString());
+        return failed;
+    }
+
+    /// <summary>--route out.txt x1 y1 x2 y2 : computes one route and writes its length, time and surface split.</summary>
+    private static int RouteTest(string[] args)
+    {
+        double P(int i) => double.Parse(args[i], CultureInfo.InvariantCulture);
+        Config cfg = Config.Load();
+        RoadGrid? grid = RoadGrid.TryLoad(RoadGrid.DefaultPath);
+        if (grid is null) { File.WriteAllText(args[1], "no data/roads.bin"); return 1; }
+
+        double[] kmh = { cfg.SpeedOffRoadKmh, cfg.SpeedWaterKmh, cfg.SpeedDirtKmh, cfg.SpeedPavedKmh };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Route? route = Router.Find(grid, cfg, P(2), P(3), P(4), P(5), kmh, CancellationToken.None);
+        watch.Stop();
+        File.WriteAllText(args[1], route is null
+            ? "no route"
+            : string.Create(CultureInfo.InvariantCulture,
+                $"total {route.TotalMetres:0} m, {route.TotalSeconds / 60:0.0} min, {route.Points.Length} points, search {watch.ElapsedMilliseconds} ms\n" +
+                $"paved {route.MetresByKind[RoadGrid.Paved]:0} m, dirt {route.MetresByKind[RoadGrid.Dirt]:0} m, " +
+                $"off-road {route.MetresByKind[RoadGrid.Land]:0} m, water {route.MetresByKind[RoadGrid.Water]:0} m\n"));
+        return route is null ? 2 : 0;
+    }
+
+    /// <summary>--build-roads tilesDir perSide outDir : recognises roads and writes roads.bin plus previews.</summary>
+    private static int BuildRoads(string[] args)
+    {
+        string outDir = args[3];
+        Directory.CreateDirectory(outDir);
+        var log = new StringBuilder();
+        try
+        {
+            int perSide = int.Parse(args[2], CultureInfo.InvariantCulture);
+            RoadGrid grid = RoadBuilder.Build(args[1], perSide, shrink: perSide * 1280 / 2560, s => log.AppendLine(s));
+            grid.Save(Path.Combine(outDir, "roads.bin"));
+            RoadBuilder.SavePreview(grid, Path.Combine(outDir, "roads-snow.png"), new Int32Rect(880, 250, 350, 350));
+            RoadBuilder.SavePreview(grid, Path.Combine(outDir, "roads-town.png"), new Int32Rect(250, 150, 350, 350));
+            RoadBuilder.SavePreview(grid, Path.Combine(outDir, "roads-south.png"), new Int32Rect(900, 2000, 700, 500));
+            log.AppendLine("saved");
+            return 0;
+        }
+        catch (Exception e)
+        {
+            log.AppendLine(e.ToString());
+            return 1;
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(outDir, "roads-build.log"), log.ToString());
+        }
+    }
+
+    /// <summary>--apply-update-test zip log : runs the file-swap step against this folder, without restarting.</summary>
+    private static int ApplyUpdateTest(string[] args)
+    {
+        try
+        {
+            string staging = Path.Combine(Path.GetTempPath(), "ScumMapUpdateTest", "files");
+            Directory.CreateDirectory(Path.GetDirectoryName(staging)!);
+            Updater.Apply(args[1], staging, AppContext.BaseDirectory, restart: false);
+            File.WriteAllText(args[2], "apply script started");
+            return 0;
+        }
+        catch (Exception e)
+        {
+            File.WriteAllText(args[2], e.ToString());
+            return 1;
+        }
+    }
+
+    /// <summary>--check-update owner/repo log : asks GitHub for the latest release and reports what was understood.</summary>
+    private static int CheckUpdateTest(string[] args)
+    {
+        var updater = new Updater(new Config { UpdateRepo = args[1] });
+        updater.CheckAsync().GetAwaiter().GetResult();
+        File.WriteAllText(args[2], $"current {Updater.Current}, latest {updater.Latest}, available {updater.UpdateAvailable}, status: {updater.Status}");
+        return 0;
+    }
+
+    private static Services MakeServices(Config cfg, out MapLayers layers)
+    {
+        layers = new MapLayers(cfg, Dispatcher.CurrentDispatcher);
+        var markers = new MarkerStore(cfg);
+        var mini = new MapView(cfg, layers, markers);
+        var nav = new Navigator(cfg, RoadGrid.TryLoad(RoadGrid.DefaultPath))
+        {
+            Player = () => mini.HasFix ? (mini.PlayerX, mini.PlayerY) : null,
+        };
+        mini.Nav = nav;
+        return new Services { Cfg = cfg, Markers = markers, Nav = nav, Player = mini, Updater = new Updater(cfg) };
+    }
+
+    /// <summary>Lets background work (tile loading, routing) finish while keeping the dispatcher alive.</summary>
+    private static void Pump(double seconds)
+    {
+        var frame = new DispatcherFrame();
+        var wait = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
+        wait.Tick += (_, _) => { wait.Stop(); frame.Continue = false; };
+        wait.Start();
+        Dispatcher.PushFrame(frame);
+    }
+
+    private static void SavePng(FrameworkElement view, int width, int height, string path)
+    {
+        view.Measure(new Size(width, height));
+        view.Arrange(new Rect(0, 0, width, height));
+        view.UpdateLayout();
+        var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        target.Render(view);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(target));
+        using FileStream fs = File.Create(path);
+        png.Save(fs);
+    }
+
+    /// <summary>--snapshot out.png x y yaw [full [zoom] | nofix] : renders a map at a position to a PNG.</summary>
+    private static int Snapshot(string[] args)
+    {
+        Config cfg = Config.Load();
+        double x = double.Parse(args[2], CultureInfo.InvariantCulture);
+        double y = double.Parse(args[3], CultureInfo.InvariantCulture);
+        double? yaw = args[4] == "none" ? null : double.Parse(args[4], CultureInfo.InvariantCulture);
+
+        Services s = MakeServices(cfg, out MapLayers layers);
+        if (args.Length < 6 || args[5] != "nofix")
+        {
+            s.Player.SetStatus(TrackerStatus.Tracking);
+            s.Player.AddSample(new Location(x, y, 0, yaw));
+        }
+
+        // "full" renders the full map instead (square, like the real window); an optional zoom factor follows it.
+        bool full = args.Length >= 6 && args[5] == "full";
+        int size = full ? 1080 : 320;
+        FrameworkElement view = s.Player;
+        if (full)
+        {
+            var fullView = new FullMapView(cfg, layers, s.Player, s.Markers, s.Nav);
+            view = fullView;
+            fullView.Measure(new Size(size, size));
+            fullView.Arrange(new Rect(0, 0, size, size));
+            fullView.Fit();
+            if (args.Length >= 7) fullView.ZoomAtPlayer(double.Parse(args[6], CultureInfo.InvariantCulture));
+        }
+
+        SavePng(view, size, size, args[1]); // first pass asks for the tiles it needs
+        s.Nav.Update();
+        Pump(2.5);
+        view.InvalidateVisual();
+        SavePng(view, size, size, args[1]);
+        return 0;
+    }
+
+    /// <summary>--snapshot-panel out.png markers|menu|settings [x y] : renders a side panel to a PNG.</summary>
+    private static int SnapshotPanel(string[] args)
+    {
+        Config cfg = Config.Load();
+        Services s = MakeServices(cfg, out _);
+        if (args.Length >= 5)
+        {
+            s.Player.AddSample(new Location(double.Parse(args[3], CultureInfo.InvariantCulture),
+                double.Parse(args[4], CultureInfo.InvariantCulture), 0, 0));
+            s.Nav.Update();
+            Pump(2.5);
+        }
+
+        UIElement content = args[2] switch
+        {
+            "markers" => new MarkersPanel(s.Markers),
+            "settings" => PanelParts.Scroll(new SettingsPanel(s)),
+            _ => new MenuPanel(s),
+        };
+        SavePng(Ui.Panel(content), 400, args[2] == "settings" ? 1500 : 1080, args[1]);
+        return 0;
+    }
+}

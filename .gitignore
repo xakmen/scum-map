@@ -1,0 +1,13 @@
+bin/
+obj/
+dist/
+
+# Map imagery and extracted data come from the release package, not from git.
+tiles/
+data/
+map.jpg
+
+# Local settings and logs.
+config.json
+tracker.log
+.claude/
