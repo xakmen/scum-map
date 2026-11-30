@@ -59,6 +59,8 @@ public sealed class MarkersPanel : DockPanel
     private readonly List<(CheckRow Row, MarkerCategory Category)> rows = new();
     private readonly List<(Border Tick, TextBlock Count, List<MarkerCategory> Group)> sections = new();
 
+    public UserGroupsBox Groups { get; }
+
     public MarkersPanel(MarkerStore markers, UserMarkers custom)
     {
         this.markers = markers;
@@ -78,7 +80,8 @@ public sealed class MarkersPanel : DockPanel
         var list = new StackPanel { Margin = new Thickness(8, 0, 8, 8) };
 
         // The user's own markers come first, in groups that are switched like the sections below.
-        list.Children.Add(new UserGroupsBox(custom));
+        Groups = new UserGroupsBox(custom);
+        list.Children.Add(Groups);
         TextBlock theirs = PanelParts.SubHeader("Мітки карти");
         theirs.Margin = new Thickness(0, 10, 0, 0);
         list.Children.Add(theirs);
@@ -164,13 +167,47 @@ public sealed class MarkersPanel : DockPanel
 }
 
 /// <summary>
-/// The user's marker groups: a tick shows or hides a group, "обрати" makes it the one new
-/// markers go into, the cross deletes it (asking once more first).
+/// Lets a text box in one of the never-focused map panels take the keyboard for a moment:
+/// the panel becomes an ordinary window, and the game gets the focus back afterwards.
+/// </summary>
+internal static class Typing
+{
+    /// <returns>Call it when the typing is over.</returns>
+    public static Action Begin(TextBox box)
+    {
+        Window? window = Window.GetWindow(box);
+        IntPtr hwnd = window is null ? IntPtr.Zero : new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        IntPtr before = Native.GetForegroundWindow();
+        long ex = hwnd == IntPtr.Zero ? 0 : Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+        bool quiet = (ex & Native.WS_EX_NOACTIVATE) != 0;
+        if (quiet)
+        {
+            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex & ~(long)Native.WS_EX_NOACTIVATE));
+            Native.SetForegroundWindow(hwnd);
+            window!.Activate();
+        }
+        box.Focus();
+        Keyboard.Focus(box);
+        box.SelectAll();
+        return () =>
+        {
+            if (!quiet) return;
+            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex));
+            if (before != IntPtr.Zero && before != hwnd) Native.SetForegroundWindow(before);
+        };
+    }
+}
+
+/// <summary>
+/// The user's marker groups, built like the map's own sections: the tick switches every marker
+/// of a group, the bar folds it open to switch or delete markers one by one. The pencil renames
+/// the group, "обрати" makes it the one new markers go into, the cross deletes it (asking once more).
 /// </summary>
 public sealed class UserGroupsBox : StackPanel
 {
     private readonly UserMarkers custom;
-    private UserGroup? confirming;
+    private readonly HashSet<UserGroup> open = new();
+    private UserGroup? confirming, renaming;
 
     public UserGroupsBox(UserMarkers custom)
     {
@@ -179,91 +216,173 @@ public sealed class UserGroupsBox : StackPanel
         Build();
     }
 
+    /// <summary>For snapshots: unfolds every group.</summary>
+    public void UnfoldAll()
+    {
+        foreach (UserGroup g in custom.Groups) open.Add(g);
+        Build();
+    }
+
+    private static Border Small(string text, Action onClick, bool accent = false)
+    {
+        Border button = Ui.Button(text, onClick, accent, size: 12);
+        button.Padding = new Thickness(7, 2, 7, 2);
+        button.Margin = new Thickness(3, 0, 0, 0);
+        button.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(button, Dock.Right);
+        return button;
+    }
+
     private void Build()
     {
         Children.Clear();
         TextBlock title = PanelParts.SubHeader("Мої мітки");
-        title.Margin = new Thickness(0, 2, 0, 2);
+        title.Margin = new Thickness(0, 2, 0, 0);
         Children.Add(title);
 
-        foreach (UserGroup group in custom.Groups)
-        {
-            bool active = ReferenceEquals(group, custom.Active);
-            var row = new DockPanel { LastChildFill = true };
-
-            Border remove = Ui.Button(ReferenceEquals(confirming, group) ? "Точно?" : "✕", () =>
-            {
-                if (ReferenceEquals(confirming, group))
-                {
-                    confirming = null;
-                    custom.RemoveGroup(group);
-                    return;
-                }
-                confirming = group;
-                Build();
-            }, size: 12);
-            remove.Padding = new Thickness(7, 2, 7, 2);
-            remove.Margin = new Thickness(3, 2, 0, 2);
-            if (ReferenceEquals(confirming, group)) remove.Background = Ui.Bad;
-            DockPanel.SetDock(remove, Dock.Right);
-            row.Children.Add(remove);
-
-            Border pick = Ui.Button(active ? "Нові сюди" : "Обрати", () => custom.SetActive(group), accent: active, size: 12);
-            pick.Padding = new Thickness(7, 2, 7, 2);
-            pick.Margin = new Thickness(3, 2, 0, 2);
-            pick.MinWidth = 74;
-            DockPanel.SetDock(pick, Dock.Right);
-            row.Children.Add(pick);
-
-            row.Children.Add(new CheckRow(group.Name, group.Visible, on => custom.SetVisible(group, on),
-                new Image { Source = UserIcons.Badge("position-marker", 0), Width = 18, Height = 18 },
-                group.Markers.Count.ToString(CultureInfo.InvariantCulture), size: 14));
-            Children.Add(row);
-        }
+        foreach (UserGroup group in custom.Groups) Children.Add(BuildGroup(group));
 
         Border add = Ui.Button("+ Група", custom.AddGroup, size: 13);
-        add.Margin = new Thickness(0, 4, 0, 0);
+        add.Margin = new Thickness(0, 5, 0, 0);
         Children.Add(add);
 
-        TextBlock hint = Ui.Label("Права кнопка миші на карті ставить мітку в обрану групу. "
-            + "Назви груп змінюються у вікні налаштувань (значок у треї).", 13, Ui.Dim);
+        TextBlock hint = Ui.Label("Права кнопка миші на карті ставить мітку в обрану групу.", 13, Ui.Dim);
         hint.TextWrapping = TextWrapping.Wrap;
         hint.TextTrimming = TextTrimming.None;
         hint.Margin = new Thickness(2, 5, 2, 0);
         Children.Add(hint);
     }
-}
 
-/// <summary>Names of the user's marker groups as text boxes; only usable in a window that takes the keyboard.</summary>
-public sealed class GroupNamesBox : StackPanel
-{
-    private readonly UserMarkers custom;
-    private int builtFor = -1;
-
-    public GroupNamesBox(UserMarkers custom)
+    private UIElement BuildGroup(UserGroup group)
     {
-        this.custom = custom;
-        // Renaming raises Changed too; rebuilding then would take the box away from under the typing.
-        custom.Changed += () => { if (custom.Groups.Count != builtFor) Build(); };
-        Build();
+        bool active = ReferenceEquals(group, custom.Active), asking = ReferenceEquals(confirming, group);
+        int shown = group.Markers.Count(m => !m.Hidden), all = group.Markers.Count;
+        bool unfolded = open.Contains(group);
+
+        // Full, partly or empty, as on the map's own sections.
+        var tick = new Border
+        {
+            Width = 14, Height = 14, BorderThickness = new Thickness(1.5), Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand,
+            Background = all > 0 && shown == all ? Ui.Accent : shown > 0 ? Ui.Dim : Brushes.Transparent,
+            BorderBrush = all > 0 && shown == all ? Ui.Accent : Ui.Dim,
+        };
+        tick.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            custom.SetVisible(group, shown != all);
+        };
+
+        var bar = new DockPanel();
+        DockPanel.SetDock(tick, Dock.Left);
+        bar.Children.Add(tick);
+
+        TextBlock arrow = Ui.Label(unfolded ? "▾" : "▸", 14, Ui.Dim);
+        arrow.Margin = new Thickness(6, 0, 0, 0);
+        DockPanel.SetDock(arrow, Dock.Right);
+        bar.Children.Add(arrow);
+
+        Border remove = Small(asking ? "Точно?" : "✕", () =>
+        {
+            if (asking)
+            {
+                confirming = null;
+                open.Remove(group);
+                custom.RemoveGroup(group);
+                return;
+            }
+            confirming = group;
+            Build();
+        });
+        if (asking) remove.Background = Ui.Bad;
+        bar.Children.Add(remove);
+
+        Border pick = Small(active ? "Нові сюди" : "Обрати", () => custom.SetActive(group), accent: active);
+        pick.MinWidth = 72;
+        bar.Children.Add(pick);
+        bar.Children.Add(Small("✎", () => { renaming = group; Build(); }));
+
+        TextBlock count = Ui.Label($"{shown}/{all}", 13, Ui.Dim);
+        count.Margin = new Thickness(8, 0, 4, 0);
+        DockPanel.SetDock(count, Dock.Right);
+        bar.Children.Add(count);
+
+        if (ReferenceEquals(renaming, group)) bar.Children.Add(NameBox(group));
+        else bar.Children.Add(Ui.Label(group.Name.ToUpperInvariant(), 15, bold: true));
+
+        var head = new Border
+        {
+            Background = Ui.Cell, BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 3, 0, 0), Child = bar, Cursor = Cursors.Hand,
+        };
+        head.MouseEnter += (_, _) => head.Background = Ui.CellHover;
+        head.MouseLeave += (_, _) => head.Background = Ui.Cell;
+        head.MouseLeftButtonUp += (_, _) =>
+        {
+            if (renaming is not null) return; // a click into the name box is not a fold
+            if (!open.Remove(group)) open.Add(group);
+            Build();
+        };
+
+        var block = new StackPanel();
+        block.Children.Add(head);
+        if (!unfolded) return block;
+
+        var body = new StackPanel { Margin = new Thickness(0, 0, 0, 4) };
+        foreach (UserMarker marker in group.Markers)
+        {
+            var row = new DockPanel { LastChildFill = true };
+            Border delete = Small("✕", () => custom.Remove(marker));
+            delete.Margin = new Thickness(3, 2, 8, 2);
+            row.Children.Add(delete);
+            row.Children.Add(new CheckRow(
+                $"{UserMarkers.Label(marker)} · {MapView.SectorCode(custom.Cfg, marker.X, marker.Y)}",
+                !marker.Hidden, on => custom.SetVisible(marker, on),
+                new Image { Source = UserIcons.Badge(marker.Icon, marker.Color), Width = 18, Height = 18 }, size: 14));
+            body.Children.Add(row);
+        }
+        if (all == 0)
+        {
+            TextBlock empty = Ui.Label("Тут ще немає міток", 13, Ui.Dim);
+            empty.Margin = new Thickness(30, 3, 8, 3);
+            body.Children.Add(empty);
+        }
+        block.Children.Add(body);
+        return block;
     }
 
-    private void Build()
+    /// <summary>The group's name as a text box that takes the keyboard until Enter, Esc or a click elsewhere.</summary>
+    private TextBox NameBox(UserGroup group)
     {
-        builtFor = custom.Groups.Count;
-        Children.Clear();
-        Children.Add(PanelParts.SubHeader("Назви груп міток"));
-        foreach (UserGroup group in custom.Groups)
+        var box = new TextBox
         {
-            var box = new TextBox
-            {
-                Text = group.Name, MaxLength = 40, FontFamily = Ui.Font, FontSize = 15,
-                Background = Ui.Cell, Foreground = Ui.Text, CaretBrush = Ui.Text, BorderBrush = Ui.Line,
-                Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(8, 3, 8, 0),
-            };
-            box.TextChanged += (_, _) => custom.Rename(group, box.Text);
-            Children.Add(box);
+            Text = group.Name, MaxLength = 40, FontFamily = Ui.Font, FontSize = 15,
+            Background = Ui.PanelBg, Foreground = Ui.Text, CaretBrush = Ui.Text, BorderBrush = Ui.Accent,
+            Padding = new Thickness(4, 1, 4, 1), VerticalAlignment = VerticalAlignment.Center,
+        };
+        Action? release = null;
+        bool done = false;
+        void Finish(bool keep)
+        {
+            if (done) return;
+            done = true;
+            renaming = null;
+            string text = box.Text;
+            release?.Invoke();
+            string old = group.Name;
+            if (keep) custom.Rename(group, text);
+            if (!keep || group.Name == old) Build(); // a real rename has rebuilt the list already
         }
+        box.Loaded += (_, _) => release = Typing.Begin(box);
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Enter or Key.Escape)) return;
+            e.Handled = true;
+            Finish(keep: e.Key == Key.Enter);
+        };
+        box.LostKeyboardFocus += (_, _) => Finish(keep: true);
+        box.MouseLeftButtonUp += (_, e) => e.Handled = true;
+        return box;
     }
 }
 
@@ -522,6 +641,7 @@ public sealed class SettingsPanel : StackPanel
         Children.Add(new SliderRow("Непрозорість", 0.3, 1, cfg.Opacity, 0.05, v => $"{v * 100:0}%", v => Set(() => cfg.Opacity = v)));
         Children.Add(new SliderRow("Огляд", 200, 5000, cfg.ViewMeters, 50, v => $"{v:0} м", v => Set(() => cfg.ViewMeters = v)));
         Children.Add(new CheckRow("Кругла", cfg.Round, on => Set(() => cfg.Round = on)));
+        Children.Add(new CheckRow("Обертати карту за поглядом (стрілка завжди вгору)", cfg.RotateMinimap, on => Set(() => cfg.RotateMinimap = on)));
         Children.Add(new CheckRow("Показувати мітки", cfg.MarkersOnMinimap, on => Set(() => cfg.MarkersOnMinimap = on)));
         Children.Add(new CheckRow("Ховати в інвентарі та меню гри", cfg.HideWhenCursorVisible, on => Set(() => cfg.HideWhenCursorVisible = on)));
         Border move = Ui.Button("Пересунути мінікарту", () => s.MoveMinimap());

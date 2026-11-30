@@ -220,6 +220,7 @@ public static class Program
         double y = double.Parse(args[3], CultureInfo.InvariantCulture);
         double? yaw = args[4] == "none" ? null : double.Parse(args[4], CultureInfo.InvariantCulture);
 
+        if (args.Length >= 6 && args[5] == "rotate") cfg.RotateMinimap = true;
         Services s = MakeServices(cfg, out MapLayers layers);
         if (args.Length < 6 || args[5] != "nofix")
         {
@@ -376,6 +377,7 @@ public static class Program
             "settings" => PanelParts.Scroll(new SettingsPanel(s)),
             _ => new MenuPanel(s),
         };
+        if (content is MarkersPanel panel) panel.Groups.UnfoldAll();
         if (args[2] == "mapmenu")
         {
             content.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));

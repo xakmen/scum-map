@@ -66,6 +66,8 @@ public sealed class Config
     public string NavMode { get; set; } = "vehicle";
 
     // --- Full map side panels ---
+    /// <summary>The minimap turns with the view so that "ahead" is always up; otherwise north is up and the arrow turns.</summary>
+    public bool RotateMinimap { get; set; } = false;
     public bool ShowMarkersPanel { get; set; } = true;
     public bool ShowMenuPanel { get; set; } = true;
     /// <summary>Zoomed all the way out, the full map shows the game's own map with only the markers drawn over it.</summary>

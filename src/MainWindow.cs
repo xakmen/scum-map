@@ -18,7 +18,8 @@ public sealed class MainWindow : Window
     private readonly Services services;
     private readonly FullMapWindow fullMap;
     private readonly DispatcherTimer saveSoon;
-    private DispatcherTimer? fullMapCheck;
+    private DispatcherTimer? fullMapCheck, awayCheck;
+    private IntPtr gameWindow;
     private SettingsWindow? settingsWindow;
     private Tracker? tracker;
     private HwndSource? source;
@@ -107,7 +108,7 @@ public sealed class MainWindow : Window
         tracker.FocusChanged += focused =>
         {
             Log.Write(cfg, $"game {(focused ? "in front" : "not in front")}");
-            if (!focused) HideFullMap();
+            if (!focused) WatchWhileAway();
         };
         tracker.KeyPressed += OnGameKey;
         view.EditMode = !cfg.Locked;
@@ -311,7 +312,8 @@ public sealed class MainWindow : Window
     private void ShowFullMap()
     {
         if (!cfg.Locked) return; // setup mode owns the mouse
-        fullMap.ShowOver(Native.GetForegroundWindow());
+        gameWindow = Native.GetForegroundWindow();
+        fullMap.ShowOver(gameWindow);
 
         // If the game did not actually open its map (no pointer appeared), step aside again.
         fullMapCheck?.Stop();
@@ -325,8 +327,36 @@ public sealed class MainWindow : Window
         fullMapCheck.Start();
     }
 
+    /// <summary>
+    /// The game is no longer in front. Working on another monitor leaves the map where it is;
+    /// a window coming to the front on the game's own monitor would end up under the map, so then it goes.
+    /// </summary>
+    private void WatchWhileAway()
+    {
+        awayCheck?.Stop();
+        if (!fullMap.IsShown) return;
+        awayCheck = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        awayCheck.Tick += (_, _) =>
+        {
+            if (!fullMap.IsShown || tracker is { GameFocused: true })
+            {
+                awayCheck?.Stop();
+                return;
+            }
+            IntPtr front = Native.GetForegroundWindow();
+            if (front == IntPtr.Zero) return;
+            Native.GetWindowThreadProcessId(front, out uint pid);
+            if (pid == (uint)Environment.ProcessId) return; // our own settings window
+            if (Native.MonitorFromWindow(front, 2) != Native.MonitorFromWindow(gameWindow, 2)) return;
+            Log.Write(cfg, "another window came to the front on the game's monitor");
+            HideFullMap();
+        };
+        awayCheck.Start();
+    }
+
     private void HideFullMap()
     {
+        awayCheck?.Stop();
         fullMapCheck?.Stop();
         fullMap.HideMap();
     }

@@ -368,10 +368,7 @@ public sealed class SettingsWindow : Window
         Border header = Ui.Header("Налаштування");
         DockPanel.SetDock(header, Dock.Top);
         root.Children.Add(header);
-        var body = new StackPanel();
-        body.Children.Add(new GroupNamesBox(s.Custom)); // typing works here, unlike on the map's panels
-        body.Children.Add(new SettingsPanel(s));
-        root.Children.Add(PanelParts.Scroll(body));
+        root.Children.Add(PanelParts.Scroll(new SettingsPanel(s)));
         Content = root;
     }
 }

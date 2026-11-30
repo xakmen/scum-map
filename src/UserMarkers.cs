@@ -15,6 +15,8 @@ public sealed class UserMarker
     public int Color { get; set; }
     public double X { get; set; }
     public double Y { get; set; }
+    /// <summary>Switched off in the panel: kept, but not drawn.</summary>
+    public bool Hidden { get; set; }
 }
 
 /// <summary>Pictograms for the user's own markers (outlines in UserIconData.cs) and their colours.</summary>
@@ -83,7 +85,8 @@ public static partial class UserIcons
 public sealed class UserGroup
 {
     public string Name { get; set; } = "";
-    public bool Visible { get; set; } = true;
+    /// <summary>Only read from files of version 0.2.0, where a group was shown or hidden as a whole.</summary>
+    public bool? Visible { get; set; }
     public List<UserMarker> Markers { get; set; } = new();
 }
 
@@ -96,8 +99,14 @@ public sealed class UserMarkers
         public List<UserGroup> Groups { get; set; } = new();
     }
 
-    private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
     private readonly string path;
+
+    public Config Cfg { get; }
     private readonly List<UserGroup> groups = new();
 
     public IReadOnlyList<UserGroup> Groups => groups;
@@ -107,6 +116,7 @@ public sealed class UserMarkers
 
     public UserMarkers(Config cfg, string? file = null)
     {
+        Cfg = cfg;
         path = file ?? Path.Combine(AppContext.BaseDirectory, "usermarkers.json");
         int active = 0;
         try
@@ -133,16 +143,21 @@ public sealed class UserMarkers
             groups.Clear();
         }
         if (groups.Count == 0) groups.Add(new UserGroup { Name = "Мої мітки" });
+        foreach (UserGroup g in groups)
+        {
+            g.Markers ??= new List<UserMarker>();
+            if (g.Visible == false) g.Markers.ForEach(m => m.Hidden = true);
+            g.Visible = null;
+        }
         Active = groups[Math.Clamp(active, 0, groups.Count - 1)];
     }
 
     public static string Label(UserMarker m) => UserIcons.NameOf(m.Icon);
 
-    /// <summary>Puts a marker into the active group, which is switched on if it was hidden.</summary>
+    /// <summary>Puts a marker into the active group.</summary>
     public void Add(string icon, int color, double x, double y)
     {
         Active.Markers.Add(new UserMarker { Icon = icon, Color = color, X = x, Y = y });
-        Active.Visible = true;
         Save();
     }
 
@@ -152,9 +167,16 @@ public sealed class UserMarkers
             if (g.Markers.Remove(marker)) { Save(); return; }
     }
 
+    public void SetVisible(UserMarker marker, bool visible)
+    {
+        marker.Hidden = !visible;
+        Save();
+    }
+
+    /// <summary>Shows or hides every marker of a group.</summary>
     public void SetVisible(UserGroup group, bool visible)
     {
-        group.Visible = visible;
+        group.Markers.ForEach(m => m.Hidden = !visible);
         Save();
     }
 
@@ -206,7 +228,7 @@ public sealed class UserMarkers
         Changed?.Invoke();
     }
 
-    private IEnumerable<UserMarker> Shown => groups.Where(g => g.Visible).SelectMany(g => g.Markers);
+    private IEnumerable<UserMarker> Shown => groups.SelectMany(g => g.Markers).Where(m => !m.Hidden);
 
     public void Draw(DrawingContext dc, Func<double, double, Point> toScreen, double width, double height, double scale)
     {

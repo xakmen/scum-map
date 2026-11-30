@@ -93,7 +93,7 @@ public sealed class MapView : FrameworkElement
         if (jump || dt < 0.05)
         {
             velX = velY = 0;
-            if (jump) { PlayerX = loc.X; PlayerY = loc.Y; }
+            if (jump) { PlayerX = loc.X; PlayerY = loc.Y; snapTurn = true; }
         }
         else
         {
@@ -115,10 +115,19 @@ public sealed class MapView : FrameworkElement
             Heading = ScreenAngle(velX, velY);
         }
 
+        if (snapTurn && Heading is double facing)
+        {
+            turn = facing;
+            snapTurn = false;
+        }
         StartAnimation();
         InvalidateVisual();
         PlayerMoved?.Invoke();
     }
+
+    // The angle the rotating minimap is drawn at: it follows Heading smoothly instead of jumping at every sample.
+    private double turn;
+    private bool snapTurn = true;
 
     private double SignX => Math.Sign(cfg.WorldRightX - cfg.WorldLeftX);
     private double SignY => Math.Sign(cfg.WorldBottomY - cfg.WorldTopY);
@@ -156,12 +165,18 @@ public sealed class MapView : FrameworkElement
         double k = 1 - Math.Exp(-dt * 10);
         PlayerX += (targetX - PlayerX) * k;
         PlayerY += (targetY - PlayerY) * k;
+        double turnLeft = 0;
+        if (Heading is double facing)
+        {
+            turnLeft = ((facing - turn) % 360 + 540) % 360 - 180; // the short way round
+            turn += turnLeft * k;
+        }
         InvalidateVisual();
         PlayerMoved?.Invoke();
 
         bool settled = Math.Abs(targetX - PlayerX) < 5 && Math.Abs(targetY - PlayerY) < 5;
         bool predictionDone = now - sampleTime > cfg.IntervalMs / 1000.0 * 1.5;
-        if (settled && (predictionDone || (velX == 0 && velY == 0))) StopAnimation();
+        if (settled && Math.Abs(turnLeft) < 0.3 && (predictionDone || (velX == 0 && velY == 0))) StopAnimation();
     }
 
     protected override void OnRender(DrawingContext dc)
@@ -183,15 +198,44 @@ public sealed class MapView : FrameworkElement
         double viewUnits = HasFix ? cfg.ViewMeters * 100 : Math.Abs(cfg.WorldRightX - cfg.WorldLeftX) * 1.05;
         double ppu = s / viewUnits;
 
-        Point ToScreen(double wx, double wy) =>
-            new(s / 2 + (wx - px) * SignX * ppu, s / 2 + (wy - py) * SignY * ppu);
+        // Turning with the view: the map is rotated about the player so that "ahead" is up.
+        bool turning = cfg.RotateMinimap && HasFix && Heading is not null;
+        double angle = turning ? -turn * Math.PI / 180 : 0, cos = Math.Cos(angle), sin = Math.Sin(angle);
+        // A turned square shows more of the map in its corners, so the picture is drawn with a margin.
+        double pad = turning ? s * 0.21 : 0;
 
-        layers.Draw(dc, ToScreen, s, s);
-        DrawSectorGrid(dc, cfg, ToScreen, s, s, dip, labels: !layers.HasImagery, GridPen);
+        Point Flat(double wx, double wy) =>
+            new(s / 2 + (wx - px) * SignX * ppu, s / 2 + (wy - py) * SignY * ppu);
+        // Markers and the route are placed at turned positions but drawn upright.
+        Point ToScreen(double wx, double wy)
+        {
+            Point p = Flat(wx, wy);
+            double dx = p.X - s / 2, dy = p.Y - s / 2;
+            return new Point(s / 2 + dx * cos - dy * sin, s / 2 + dx * sin + dy * cos);
+        }
+        Point Padded(double wx, double wy)
+        {
+            Point p = Flat(wx, wy);
+            return new Point(p.X + pad, p.Y + pad);
+        }
+
+        if (turning)
+        {
+            dc.PushTransform(new RotateTransform(-turn, s / 2, s / 2));
+            dc.PushTransform(new TranslateTransform(-pad, -pad));
+        }
+        layers.Draw(dc, Padded, s + pad * 2, s + pad * 2);
+        DrawSectorGrid(dc, cfg, Padded, s + pad * 2, s + pad * 2, dip, labels: !layers.HasImagery, GridPen);
+        if (turning)
+        {
+            dc.Pop();
+            dc.Pop();
+        }
+
         // Pictogram badges up close, plain dots once the view is wide enough for them to pile up.
         if (HasFix && cfg.MarkersOnMinimap)
         {
-            double half = viewUnits / 2;
+            double half = viewUnits / 2 * (turning ? 1.42 : 1);
             markers.Draw(dc, ToScreen, s, s, badges: cfg.ViewMeters <= 2500, 0.85,
                 (px - half, py - half, px + half, py + half));
         }
@@ -200,7 +244,14 @@ public sealed class MapView : FrameworkElement
         if (HasFix)
         {
             DrawWaypointOnMinimap(dc, ToScreen, s);
-            DrawPlayer(dc, new Point(s / 2, s / 2), Heading, 1);
+            DrawPlayer(dc, new Point(s / 2, s / 2), turning ? Heading - turn : Heading, 1);
+        }
+        if (turning)
+        {
+            // Where north went.
+            FormattedText north = Text("N", 13, Ui.Accent, dip);
+            double reach = s / 2 - 13;
+            DrawPill(dc, north, s / 2 + Math.Sin(angle) * reach, s / 2 - Math.Cos(angle) * reach);
         }
         dc.Pop();
 
