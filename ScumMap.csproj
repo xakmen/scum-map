@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -11,9 +11,10 @@
     <RootNamespace>ScumMap</RootNamespace>
     <AssemblyName>ScumMap</AssemblyName>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- Bump this for every release; the release tag must be "v" + this number. -->
-    <Version>0.1.2</Version>
+    <Version>0.2.0</Version>
     <!-- GitHub repository the program updates itself from. -->
     <UpdateRepo>xakmen/scum-map</UpdateRepo>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>

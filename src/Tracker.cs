@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -207,6 +207,8 @@ public sealed class Tracker : IDisposable
         // A settings screen is waiting for a key to bind: it gets this press, whoever has focus.
         if (capture is not null)
         {
+            // A combination is being bound: Ctrl, Alt, Shift and Win are part of it, not the key itself.
+            if (captureSkipsModifiers && IsModifier(vk)) return;
             Action<int> taker = capture;
             capture = null;
             taker(vk);
@@ -232,7 +234,17 @@ public sealed class Tracker : IDisposable
     private Action<int>? capture;
 
     /// <summary>Hands the next physical key press to the callback instead of treating it as a command.</summary>
-    public void CaptureNextKey(Action<int> callback) => capture = callback;
+    public void CaptureNextKey(Action<int> callback, bool skipModifiers = false)
+    {
+        capture = callback;
+        captureSkipsModifiers = skipModifiers;
+    }
+
+    private bool captureSkipsModifiers;
+
+    private static bool IsModifier(int vk) =>
+        vk is Native.VK_SHIFT or Native.VK_CONTROL or Native.VK_MENU or Native.VK_LWIN or Native.VK_RWIN
+        || (vk >= 0xA0 && vk <= 0xA5);
 
     /// <summary>Picks up a changed polling interval from the settings.</summary>
     public void ApplyInterval() => timer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(cfg.IntervalMs, 150, 5000));

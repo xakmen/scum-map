@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -38,14 +38,23 @@ public sealed class MainWindow : Window
         };
         nav.Changed += view.InvalidateVisual;
         view.Nav = nav;
+        var custom = new UserMarkers(cfg);
+        custom.Changed += view.InvalidateVisual;
+        view.Custom = custom;
 
         services = new Services
         {
-            Cfg = cfg, Markers = markers, Nav = nav, Player = view, Updater = new Updater(cfg),
+            Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = view, Updater = new Updater(cfg),
         };
         services.SettingsChanged = ApplySettings;
         services.MoveMinimap = () => { if (cfg.Locked) ToggleLock(); };
         services.CaptureKey = callback => tracker?.CaptureNextKey(callback);
+        services.CaptureHotkey = callback => tracker?.CaptureNextKey(vk =>
+        {
+            int mods = (Native.IsDown(Native.VK_MENU) ? 1 : 0) | (Native.IsDown(Native.VK_CONTROL) ? 2 : 0)
+                | (Native.IsDown(Native.VK_SHIFT) ? 4 : 0);
+            callback(vk == Native.VK_ESCAPE ? 0 : (mods << 16) | vk);
+        }, skipModifiers: true);
         services.Quit = Close;
         fullMap = new FullMapWindow(services, layers);
 
@@ -83,11 +92,7 @@ public sealed class MainWindow : Window
         KeepOnScreen();
         ApplyWindowStyle();
 
-        const uint mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
-        Native.RegisterHotKey(hwnd, HotkeyToggle, mods, (uint)KeyInterop.VirtualKeyFromKey(Key.M));
-        Native.RegisterHotKey(hwnd, HotkeyLock, mods, (uint)KeyInterop.VirtualKeyFromKey(Key.L));
-        Native.RegisterHotKey(hwnd, HotkeyZoomIn, mods, (uint)KeyInterop.VirtualKeyFromKey(Key.PageUp));
-        Native.RegisterHotKey(hwnd, HotkeyZoomOut, mods, (uint)KeyInterop.VirtualKeyFromKey(Key.PageDown));
+        RegisterHotkeys();
 
         tracker = new Tracker(cfg, source);
         tracker.Sample += view.AddSample;
@@ -112,6 +117,7 @@ public sealed class MainWindow : Window
         Opacity = Math.Clamp(cfg.Opacity, 0.2, 1);
         view.InvalidateVisual();
         tracker?.ApplyInterval();
+        RegisterHotkeys();
         UpdateViewVisibility();
         services.Nav.Update();
         saveSoon.Stop();
@@ -152,16 +158,40 @@ public sealed class MainWindow : Window
         Native.SetWindowLongPtr(source.Handle, Native.GWL_EXSTYLE, new IntPtr(ex));
     }
 
+    /// <summary>(Re)registers the global hotkeys from the settings and names them in the tray menu.</summary>
+    private void RegisterHotkeys()
+    {
+        if (source is null) return;
+        (int Id, int Code)[] keys =
+        {
+            (HotkeyToggle, cfg.HotkeyToggle), (HotkeyLock, cfg.HotkeyMove),
+            (HotkeyZoomIn, cfg.HotkeyZoomIn), (HotkeyZoomOut, cfg.HotkeyZoomOut),
+        };
+        foreach ((int id, int code) in keys)
+        {
+            Native.UnregisterHotKey(source.Handle, id);
+            // The modifier bits in the settings are the very ones RegisterHotKey takes.
+            if ((code & 0xFFFF) != 0)
+                Native.RegisterHotKey(source.Handle, id, (uint)(code >> 16) & 7 | Native.MOD_NOREPEAT, (uint)(code & 0xFFFF));
+        }
+        if (toggleItem is not null) toggleItem.Text = $"Показати / сховати мінікарту  ({PanelParts.HotkeyName(cfg.HotkeyToggle)})";
+        if (lockItem is not null) lockItem.Text = $"Пересунути мінікарту  ({PanelParts.HotkeyName(cfg.HotkeyMove)})";
+    }
+
+    private Forms.ToolStripMenuItem? toggleItem;
+
     private void CreateTray()
     {
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Налаштування", null, (_, _) => ShowSettings());
-        menu.Items.Add("Показати / сховати мінікарту  (Ctrl+Alt+M)", null, (_, _) => ToggleVisible());
-        lockItem = new Forms.ToolStripMenuItem("Пересунути мінікарту  (Ctrl+Alt+L)", null, (_, _) => ToggleLock())
+        toggleItem = new Forms.ToolStripMenuItem("Показати / сховати мінікарту", null, (_, _) => ToggleVisible());
+        menu.Items.Add(toggleItem);
+        lockItem = new Forms.ToolStripMenuItem("Пересунути мінікарту", null, (_, _) => ToggleLock())
         {
             Checked = !cfg.Locked,
         };
         menu.Items.Add(lockItem);
+        RegisterHotkeys(); // names the two items above
         menu.Items.Add("Перевірити оновлення", null, (_, _) =>
         {
             ShowSettings();
@@ -258,7 +288,7 @@ public sealed class MainWindow : Window
         if (!cfg.FullMapEnabled) return;
         if (vk == cfg.MapKeyVk)
         {
-            if (fullMap.IsVisible) HideFullMap();
+            if (fullMap.IsShown) HideFullMap();
             else ShowFullMap();
         }
         else if (vk == Native.VK_ESCAPE || vk == Native.VK_TAB)
@@ -286,7 +316,7 @@ public sealed class MainWindow : Window
     private void HideFullMap()
     {
         fullMapCheck?.Stop();
-        if (fullMap.IsVisible) fullMap.Hide();
+        fullMap.HideMap();
     }
 
     /// <summary>Hides only the drawing, so this never fights with the user's own show/hide toggle.</summary>

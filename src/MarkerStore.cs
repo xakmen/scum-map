@@ -305,7 +305,7 @@ public static class MarkerIcons
     }
 
     /// <summary>Renders a drawing centred on the origin into a square bitmap, two pixels per unit.</summary>
-    private static ImageSource Rasterise(Drawing drawing, double size)
+    internal static ImageSource Rasterise(Drawing drawing, double size)
     {
         const double pixelsPerUnit = 2;
         var visual = new DrawingVisual();

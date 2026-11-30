@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
@@ -100,6 +100,10 @@ public sealed class CheckRow : Border
     private readonly Border box;
     private readonly Action<bool> changed;
     private bool value;
+    private TextBlock? rightText;
+
+    /// <summary>The dim text at the right edge (a count), if the row was made with one.</summary>
+    public string Right { set { if (rightText is not null) rightText.Text = value; } }
 
     public CheckRow(string label, bool value, Action<bool> changed, UIElement? icon = null, string? right = null, double size = 15)
     {
@@ -116,7 +120,7 @@ public sealed class CheckRow : Border
         row.Children.Add(box);
         if (right is not null)
         {
-            TextBlock count = Ui.Label(right, size - 2, Ui.Dim);
+            TextBlock count = rightText = Ui.Label(right, size - 2, Ui.Dim);
             count.Margin = new Thickness(8, 0, 0, 0);
             DockPanel.SetDock(count, Dock.Right);
             row.Children.Add(count);

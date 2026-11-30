@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text.Json;
 
@@ -68,6 +68,20 @@ public sealed class Config
     // --- Full map side panels ---
     public bool ShowMarkersPanel { get; set; } = true;
     public bool ShowMenuPanel { get; set; } = true;
+    /// <summary>Zoomed all the way out, the full map shows the game's own map with only the markers drawn over it.</summary>
+    public bool GameMapWhenZoomedOut { get; set; } = true;
+
+    // --- Global hotkeys: modifiers (1 Alt, 2 Ctrl, 4 Shift) in the high word, the key's virtual code in the low one ---
+    public int HotkeyToggle { get; set; } = (3 << 16) | 0x4D;  // Ctrl+Alt+M
+    public int HotkeyMove { get; set; } = (3 << 16) | 0x4C;    // Ctrl+Alt+L
+    public int HotkeyZoomIn { get; set; } = (3 << 16) | 0x21;  // Ctrl+Alt+PgUp
+    public int HotkeyZoomOut { get; set; } = (3 << 16) | 0x22; // Ctrl+Alt+PgDn
+
+    // --- The user's own markers ---
+    /// <summary>Only read when taking over markers saved by version 0.1; groups keep their own switch now.</summary>
+    public bool ShowUserMarkers { get; set; } = true;
+    /// <summary>Index of the colour last picked for a new marker.</summary>
+    public int UserMarkerColor { get; set; } = 0;
 
     // --- Updates ---
     /// <summary>GitHub repository "owner/name" to update from; empty uses the one built into the program.</summary>

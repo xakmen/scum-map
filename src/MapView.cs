@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
@@ -37,6 +37,9 @@ public sealed class MapView : FrameworkElement
     private static readonly Brush ArrowFill = Frozen(new SolidColorBrush(Color.FromRgb(0xFF, 0xC4, 0x00)));
 
     private readonly MarkerStore markers;
+
+    /// <summary>The user's own markers; drawn on the minimap as well.</summary>
+    public UserMarkers? Custom { get; set; }
 
     public MapView(Config cfg, MapLayers layers, MarkerStore markers)
     {
@@ -192,6 +195,7 @@ public sealed class MapView : FrameworkElement
             markers.Draw(dc, ToScreen, s, s, badges: cfg.ViewMeters <= 2500, 0.85,
                 (px - half, py - half, px + half, py + half));
         }
+        if (HasFix) Custom?.Draw(dc, ToScreen, s, s, 0.8);
 
         if (HasFix)
         {

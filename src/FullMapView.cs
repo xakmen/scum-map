@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
@@ -8,7 +8,7 @@ using System.Windows.Threading;
 namespace ScumMap;
 
 /// <summary>
-/// The full map: drag to pan, wheel to zoom, right-click to set the navigation target,
+/// The full map: drag to pan, wheel to zoom, right-click for the menu (route here, own markers),
 /// middle-click to centre on the player.
 ///
 /// It is drawn as two layers. The map layer (tiles, grid, markers, route) is only redrawn
@@ -21,6 +21,7 @@ public sealed class FullMapView : FrameworkElement
     private readonly MapLayers layers;
     private readonly MapView player;
     private readonly MarkerStore markers;
+    private readonly UserMarkers custom;
     private readonly Navigator nav;
     private readonly DrawingVisual mapLayer = new(), overlay = new();
 
@@ -30,17 +31,41 @@ public sealed class FullMapView : FrameworkElement
     private Point mouse;
     private bool mouseInside;
     private MapMarker? hovered;
+    private UserMarker? hoveredOwn;
+    private bool seeThrough, wasAtFit;
+
+    /// <summary>Right-click on the map: where, the world point to act on (snapped to a marker), and the user's marker there.</summary>
+    public event Action<Point, double, double, UserMarker?>? MenuRequested;
+    /// <summary>Any mouse press or wheel turn on the map.</summary>
+    public event Action? Pressed;
+    /// <summary>The view reached or left the whole-island zoom.</summary>
+    public event Action? FitChanged;
+
+    /// <summary>True while the whole island exactly fills the view.</summary>
+    public bool AtFit => ppu <= FitPpu * 1.0001;
+
+    /// <summary>
+    /// Leaves out the map picture, so that in a see-through window the game's own map shows
+    /// with only the markers, the route and the player drawn over it.
+    /// </summary>
+    public bool SeeThrough
+    {
+        get => seeThrough;
+        set { seeThrough = value; RequestMap(); }
+    }
     private bool mapDirty, overlayDirty, renderQueued;
 
     private static readonly Brush Backdrop = Ui.Make(0xFF, 0x10, 0x13, 0x15);
+    private static readonly Brush Film = Ui.Make(0x01, 0, 0, 0);
     private static readonly Pen GridPen = MapView.FrozenPen(Color.FromArgb(0x90, 0, 0, 0), 1.5);
 
-    public FullMapView(Config cfg, MapLayers layers, MapView player, MarkerStore markers, Navigator nav)
+    public FullMapView(Config cfg, MapLayers layers, MapView player, MarkerStore markers, UserMarkers custom, Navigator nav)
     {
         this.cfg = cfg;
         this.layers = layers;
         this.player = player;
         this.markers = markers;
+        this.custom = custom;
         this.nav = nav;
         Focusable = false;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
@@ -49,6 +74,7 @@ public sealed class FullMapView : FrameworkElement
 
         layers.TileLoaded += RequestMap;
         markers.Changed += RequestMap;
+        custom.Changed += RequestMap;
         nav.Changed += RequestMap;
         player.PlayerMoved += RequestMap;
         IsVisibleChanged += (_, _) => RequestMap();
@@ -62,6 +88,11 @@ public sealed class FullMapView : FrameworkElement
 
     private void RequestMap()
     {
+        if (AtFit != wasAtFit)
+        {
+            wasAtFit = AtFit;
+            FitChanged?.Invoke();
+        }
         mapDirty = overlayDirty = true;
         Queue();
     }
@@ -122,6 +153,15 @@ public sealed class FullMapView : FrameworkElement
         RequestMap();
     }
 
+    /// <summary>After the window changed size: keeps the zoom and the place, as far as they still fit.</summary>
+    public void KeepView()
+    {
+        if (ppu <= 0 || ActualWidth <= 0) { Fit(); return; }
+        ppu = Math.Clamp(ppu, FitPpu, 1 / 40.0);
+        ClampCentre();
+        RequestMap();
+    }
+
     /// <summary>Centres on the player and magnifies the fitted view by the given factor.</summary>
     public void ZoomAtPlayer(double factor)
     {
@@ -156,6 +196,7 @@ public sealed class FullMapView : FrameworkElement
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         if (ppu <= 0) return;
+        Pressed?.Invoke();
         Point at = e.GetPosition(this);
         (double wx, double wy) = ToWorld(at);
 
@@ -171,6 +212,7 @@ public sealed class FullMapView : FrameworkElement
 
     protected override void OnMouseDown(MouseButtonEventArgs e)
     {
+        Pressed?.Invoke();
         if (e.ChangedButton == MouseButton.Left)
         {
             dragFrom = e.GetPosition(this);
@@ -185,21 +227,26 @@ public sealed class FullMapView : FrameworkElement
         }
         else if (e.ChangedButton == MouseButton.Right)
         {
-            ToggleWaypoint(e.GetPosition(this));
+            OpenMenu(e.GetPosition(this));
         }
     }
 
-    /// <summary>Right-click sets the navigation target (snapping to a marker); right-click on it clears it.</summary>
-    private void ToggleWaypoint(Point at)
+    /// <summary>Right-click on the target clears it; anywhere else it asks for the menu (route here, own markers).</summary>
+    private void OpenMenu(Point at)
     {
         (double x, double y) = ToWorld(at);
         if (cfg.WaypointX is double wx && cfg.WaypointY is double wy && (ToScreen(wx, wy) - at).Length < 14)
+        {
             nav.ClearTarget();
-        else if (markers.FindNear(x, y, HitRadius / ppu) is MapMarker m)
-            nav.SetTarget(m.X, m.Y);
-        else
-            nav.SetTarget(x, y);
+            return;
+        }
+        UserMarker? own = custom.FindNear(x, y, OwnHitRadius / ppu);
+        if (own is not null) (x, y) = (own.X, own.Y);
+        else if (markers.FindNear(x, y, HitRadius / ppu) is MapMarker m) (x, y) = (m.X, m.Y);
+        MenuRequested?.Invoke(at, x, y, own);
     }
+
+    private const double OwnHitRadius = 14;
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -212,13 +259,15 @@ public sealed class FullMapView : FrameworkElement
             ClampCentre();
             dragFrom = mouse;
             hovered = null;
+            hoveredOwn = null;
             RequestMap();
             return;
         }
         if (ppu > 0)
         {
             (double x, double y) = ToWorld(mouse);
-            hovered = markers.FindNear(x, y, HitRadius / ppu);
+            hoveredOwn = custom.FindNear(x, y, OwnHitRadius / ppu);
+            hovered = hoveredOwn is null ? markers.FindNear(x, y, HitRadius / ppu) : null;
         }
         RequestOverlay(); // the map itself has not changed
     }
@@ -234,6 +283,7 @@ public sealed class FullMapView : FrameworkElement
     {
         mouseInside = false;
         hovered = null;
+        hoveredOwn = null;
         RequestOverlay();
     }
 
@@ -245,16 +295,21 @@ public sealed class FullMapView : FrameworkElement
         double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         using DrawingContext dc = mapLayer.RenderOpen();
 
-        dc.DrawRectangle(Backdrop, null, new Rect(0, 0, w, h));
+        // See-through: a barely-there film instead of the picture, so the window still takes the mouse.
+        dc.DrawRectangle(seeThrough ? Film : Backdrop, null, new Rect(0, 0, w, h));
         dc.PushClip(new RectangleGeometry(new Rect(0, 0, w, h)));
 
-        layers.Draw(dc, ToScreen, w, h);
-        MapView.DrawSectorGrid(dc, cfg, ToScreen, w, h, dip, labels: true, GridPen);
+        if (!seeThrough)
+        {
+            layers.Draw(dc, ToScreen, w, h);
+            MapView.DrawSectorGrid(dc, cfg, ToScreen, w, h, dip, labels: true, GridPen);
+        }
 
         // Dots for the whole-island view, pictogram badges once zoomed in.
         (double x0, double y0) = ToWorld(new Point(-20, -20));
         (double x1, double y1) = ToWorld(new Point(w + 20, h + 20));
         markers.Draw(dc, ToScreen, w, h, Badges, 1.1, (x0, y0, x1, y1));
+        custom.Draw(dc, ToScreen, w, h, 1);
 
         if (cfg.WaypointX is double wx && cfg.WaypointY is double wy)
         {
@@ -288,9 +343,10 @@ public sealed class FullMapView : FrameworkElement
         using DrawingContext dc = overlay.RenderOpen();
         if (!mouseInside || ppu <= 0) return;
 
-        if (hovered is not null)
+        string? name = hoveredOwn is not null ? UserMarkers.Label(hoveredOwn) : hovered?.Label;
+        if (name is not null)
         {
-            FormattedText label = MapView.Text(hovered.Label, 14, Brushes.White, dip);
+            FormattedText label = MapView.Text(name, 14, Brushes.White, dip);
             double x = Math.Clamp(mouse.X, label.Width / 2 + 10, w - label.Width / 2 - 10);
             MapView.DrawPill(dc, label, x, Math.Max(14, mouse.Y - 24));
         }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -37,8 +37,19 @@ internal static class PanelParts
         0x6D => "NumPad -",
         0x6B => "NumPad +",
         >= 0x60 and <= 0x69 => "NumPad " + (vk - 0x60),
+        0x21 => "PgUp",
+        0x22 => "PgDn",
         _ => KeyInterop.KeyFromVirtualKey(vk).ToString(),
     };
+
+    /// <summary>A key combination as stored in the settings: modifiers in the high word, the key in the low one.</summary>
+    public static string HotkeyName(int code)
+    {
+        if ((code & 0xFFFF) == 0) return "—";
+        int mods = code >> 16;
+        return ((mods & 2) != 0 ? "Ctrl+" : "") + ((mods & 1) != 0 ? "Alt+" : "") + ((mods & 4) != 0 ? "Shift+" : "")
+            + KeyName(code & 0xFFFF);
+    }
 }
 
 /// <summary>Left panel of the full map: which marker categories are shown.</summary>
@@ -48,7 +59,7 @@ public sealed class MarkersPanel : DockPanel
     private readonly List<(CheckRow Row, MarkerCategory Category)> rows = new();
     private readonly List<(Border Tick, TextBlock Count, List<MarkerCategory> Group)> sections = new();
 
-    public MarkersPanel(MarkerStore markers)
+    public MarkersPanel(MarkerStore markers, UserMarkers custom)
     {
         this.markers = markers;
         LastChildFill = true;
@@ -65,6 +76,12 @@ public sealed class MarkersPanel : DockPanel
         Children.Add(buttons);
 
         var list = new StackPanel { Margin = new Thickness(8, 0, 8, 8) };
+
+        // The user's own markers come first, in groups that are switched like the sections below.
+        list.Children.Add(new UserGroupsBox(custom));
+        TextBlock theirs = PanelParts.SubHeader("Мітки карти");
+        theirs.Margin = new Thickness(0, 10, 0, 0);
+        list.Children.Add(theirs);
         foreach (IGrouping<string, MarkerCategory> section in markers.Categories.GroupBy(c => c.Section))
             list.Children.Add(BuildSection(section.Key, section.ToList()));
         Children.Add(PanelParts.Scroll(list));
@@ -146,6 +163,110 @@ public sealed class MarkersPanel : DockPanel
     }
 }
 
+/// <summary>
+/// The user's marker groups: a tick shows or hides a group, "обрати" makes it the one new
+/// markers go into, the cross deletes it (asking once more first).
+/// </summary>
+public sealed class UserGroupsBox : StackPanel
+{
+    private readonly UserMarkers custom;
+    private UserGroup? confirming;
+
+    public UserGroupsBox(UserMarkers custom)
+    {
+        this.custom = custom;
+        custom.Changed += Build;
+        Build();
+    }
+
+    private void Build()
+    {
+        Children.Clear();
+        TextBlock title = PanelParts.SubHeader("Мої мітки");
+        title.Margin = new Thickness(0, 2, 0, 2);
+        Children.Add(title);
+
+        foreach (UserGroup group in custom.Groups)
+        {
+            bool active = ReferenceEquals(group, custom.Active);
+            var row = new DockPanel { LastChildFill = true };
+
+            Border remove = Ui.Button(ReferenceEquals(confirming, group) ? "Точно?" : "✕", () =>
+            {
+                if (ReferenceEquals(confirming, group))
+                {
+                    confirming = null;
+                    custom.RemoveGroup(group);
+                    return;
+                }
+                confirming = group;
+                Build();
+            }, size: 12);
+            remove.Padding = new Thickness(7, 2, 7, 2);
+            remove.Margin = new Thickness(3, 2, 0, 2);
+            if (ReferenceEquals(confirming, group)) remove.Background = Ui.Bad;
+            DockPanel.SetDock(remove, Dock.Right);
+            row.Children.Add(remove);
+
+            Border pick = Ui.Button(active ? "Нові сюди" : "Обрати", () => custom.SetActive(group), accent: active, size: 12);
+            pick.Padding = new Thickness(7, 2, 7, 2);
+            pick.Margin = new Thickness(3, 2, 0, 2);
+            pick.MinWidth = 74;
+            DockPanel.SetDock(pick, Dock.Right);
+            row.Children.Add(pick);
+
+            row.Children.Add(new CheckRow(group.Name, group.Visible, on => custom.SetVisible(group, on),
+                new Image { Source = UserIcons.Badge("position-marker", 0), Width = 18, Height = 18 },
+                group.Markers.Count.ToString(CultureInfo.InvariantCulture), size: 14));
+            Children.Add(row);
+        }
+
+        Border add = Ui.Button("+ Група", custom.AddGroup, size: 13);
+        add.Margin = new Thickness(0, 4, 0, 0);
+        Children.Add(add);
+
+        TextBlock hint = Ui.Label("Права кнопка миші на карті ставить мітку в обрану групу. "
+            + "Назви груп змінюються у вікні налаштувань (значок у треї).", 13, Ui.Dim);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        hint.Margin = new Thickness(2, 5, 2, 0);
+        Children.Add(hint);
+    }
+}
+
+/// <summary>Names of the user's marker groups as text boxes; only usable in a window that takes the keyboard.</summary>
+public sealed class GroupNamesBox : StackPanel
+{
+    private readonly UserMarkers custom;
+    private int builtFor = -1;
+
+    public GroupNamesBox(UserMarkers custom)
+    {
+        this.custom = custom;
+        // Renaming raises Changed too; rebuilding then would take the box away from under the typing.
+        custom.Changed += () => { if (custom.Groups.Count != builtFor) Build(); };
+        Build();
+    }
+
+    private void Build()
+    {
+        builtFor = custom.Groups.Count;
+        Children.Clear();
+        Children.Add(PanelParts.SubHeader("Назви груп міток"));
+        foreach (UserGroup group in custom.Groups)
+        {
+            var box = new TextBox
+            {
+                Text = group.Name, MaxLength = 40, FontFamily = Ui.Font, FontSize = 15,
+                Background = Ui.Cell, Foreground = Ui.Text, CaretBrush = Ui.Text, BorderBrush = Ui.Line,
+                Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(8, 3, 8, 0),
+            };
+            box.TextChanged += (_, _) => custom.Rename(group, box.Text);
+            Children.Add(box);
+        }
+    }
+}
+
 /// <summary>Children laid out in one row of equal widths, with a small gap.</summary>
 public sealed class UniformGridRow : System.Windows.Controls.Primitives.UniformGrid
 {
@@ -188,7 +309,7 @@ public sealed class NavPanel : StackPanel
         Children.Add(fromCard);
         Children.Add(toCard);
 
-        hint = Ui.Label("Права кнопка миші на карті ставить точку призначення. По мітці — рівно на неї.", 13, Ui.Dim);
+        hint = Ui.Label("Права кнопка миші на карті відкриває меню: маршрут сюди або власна мітка. По мітці — рівно на неї.", 13, Ui.Dim);
         hint.TextWrapping = TextWrapping.Wrap;
         hint.TextTrimming = TextTrimming.None;
         hint.Margin = new Thickness(2, 6, 2, 0);
@@ -413,6 +534,7 @@ public sealed class SettingsPanel : StackPanel
         Children.Add(KeyRow("Карта у SCUM", () => cfg.MapKeyVk, vk => cfg.MapKeyVk = vk));
         Children.Add(KeyRow("Чат у SCUM", () => cfg.ChatKeyVk, vk => cfg.ChatKeyVk = vk));
         Children.Add(new CheckRow("Замінювати ігрову карту своєю", cfg.FullMapEnabled, on => Set(() => cfg.FullMapEnabled = on)));
+        Children.Add(new CheckRow("На повному віддаленні — карта гри з мітками", cfg.GameMapWhenZoomedOut, on => Set(() => cfg.GameMapWhenZoomedOut = on)));
 
         Children.Add(PanelParts.SubHeader("Швидкість для маршруту"));
         Children.Add(new SliderRow("Асфальт", 20, 120, cfg.SpeedPavedKmh, 5, v => $"{v:0} км/год", v => Set(() => cfg.SpeedPavedKmh = v)));
@@ -438,13 +560,15 @@ public sealed class SettingsPanel : StackPanel
         Children.Add(updateButton);
 
         Children.Add(PanelParts.SubHeader("Клавіші"));
+        Children.Add(KeyRow("Показати / сховати мінікарту", () => cfg.HotkeyToggle, v => cfg.HotkeyToggle = v, combo: true));
+        Children.Add(KeyRow("Пересунути мінікарту", () => cfg.HotkeyMove, v => cfg.HotkeyMove = v, combo: true));
+        Children.Add(KeyRow("Наблизити мінікарту", () => cfg.HotkeyZoomIn, v => cfg.HotkeyZoomIn = v, combo: true));
+        Children.Add(KeyRow("Віддалити мінікарту", () => cfg.HotkeyZoomOut, v => cfg.HotkeyZoomOut = v, combo: true));
         foreach (string line in new[]
         {
-            "Ctrl+Alt+M — показати / сховати мінікарту",
-            "Ctrl+Alt+L — пересунути мінікарту",
-            "Ctrl+Alt+PgUp / PgDn — масштаб мінікарти",
+            "Клацніть кнопку й натисніть нове сполучення; Esc — скасувати.",
             "На карті: ліва кнопка — рух, колесо — масштаб,",
-            "права — точка призначення, середня — до себе",
+            "права — меню (маршрут, своя мітка), середня — до себе",
         })
         {
             TextBlock text = Ui.Label(line, 13, Ui.Dim);
@@ -477,18 +601,22 @@ public sealed class SettingsPanel : StackPanel
     }
 
     /// <summary>A key binding: click the button, then press the key.</summary>
-    private UIElement KeyRow(string label, Func<int> get, Action<int> set)
+    /// <param name="combo">A global hotkey with its modifiers (Ctrl+Alt+M) rather than a single game key.</param>
+    private UIElement KeyRow(string label, Func<int> get, Action<int> set, bool combo = false)
     {
+        string Name() => (combo ? PanelParts.HotkeyName(get()) : PanelParts.KeyName(get())).ToUpperInvariant();
         Border? button = null;
-        button = Ui.Button(PanelParts.KeyName(get()), () =>
+        button = Ui.Button(Name(), () =>
         {
             ((TextBlock)button!.Child).Text = "НАТИСНІТЬ КЛАВІШУ…";
-            s.CaptureKey(vk =>
+            Action<int> taken = code =>
             {
-                if (vk != 0x1B) set(vk); // Esc cancels
-                ((TextBlock)button.Child).Text = PanelParts.KeyName(get()).ToUpperInvariant();
+                if (code != 0 && code != 0x1B) set(code); // Esc cancels
+                ((TextBlock)button.Child).Text = Name();
                 s.SettingsChanged();
-            });
+            };
+            if (combo) s.CaptureHotkey(taken);
+            else s.CaptureKey(taken);
         }, size: 13);
         button.Padding = new Thickness(8, 2, 8, 2);
         button.MinWidth = 96;

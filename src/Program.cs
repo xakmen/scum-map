@@ -1,5 +1,7 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -20,6 +22,7 @@ public static class Program
         if (args.Length >= 5 && args[0] == "--snapshot") return Snapshot(args);
         if (args.Length >= 3 && args[0] == "--snapshot-panel") return SnapshotPanel(args);
         if (args.Length >= 2 && args[0] == "--bench") return Bench(args);
+        if (args.Length >= 2 && args[0] == "--make-icon") return MakeIcon(args[1]);
         if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
         if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
@@ -178,7 +181,10 @@ public static class Program
             Player = () => mini.HasFix ? (mini.PlayerX, mini.PlayerY) : null,
         };
         mini.Nav = nav;
-        return new Services { Cfg = cfg, Markers = markers, Nav = nav, Player = mini, Updater = new Updater(cfg) };
+        // Dev runs keep their markers apart from the real ones.
+        var custom = new UserMarkers(cfg, Path.Combine(Path.GetTempPath(), "scum-map-dev-markers.json"));
+        mini.Custom = custom;
+        return new Services { Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = mini, Updater = new Updater(cfg) };
     }
 
     /// <summary>Lets background work (tile loading, routing) finish while keeping the dispatcher alive.</summary>
@@ -226,7 +232,7 @@ public static class Program
         FrameworkElement view = s.Player;
         if (full)
         {
-            var fullView = new FullMapView(cfg, layers, s.Player, s.Markers, s.Nav);
+            var fullView = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
             view = fullView;
             fullView.Measure(new Size(size, size));
             fullView.Arrange(new Rect(0, 0, size, size));
@@ -249,7 +255,7 @@ public static class Program
         Services s = MakeServices(cfg, out MapLayers layers);
         s.Markers.SetEnabledQuietly(all: true);
         s.Player.AddSample(new Location(-109043, -337618, 0, 40));
-        var view = new FullMapView(cfg, layers, s.Player, s.Markers, s.Nav);
+        var view = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
         view.Measure(new Size(1080, 1080));
         view.Arrange(new Rect(0, 0, 1080, 1080));
 
@@ -270,6 +276,54 @@ public static class Program
         return 0;
     }
 
+    /// <summary>--make-icon app.ico : draws the program's icon (a map pin on a yellow disc) in the usual sizes.</summary>
+    private static int MakeIcon(string path)
+    {
+        Geometry pin = Geometry.Parse("F1 " + UserIcons.All.First(i => i.Key == "position-marker").Path);
+        Brush disc = Ui.Accent, ink = Ui.Make(0xFF, 0x14, 0x14, 0x14);
+        int[] sizes = { 16, 20, 24, 32, 48, 64, 256 };
+        var images = new List<byte[]>();
+        foreach (int size in sizes)
+        {
+            var visual = new DrawingVisual();
+            using (DrawingContext dc = visual.RenderOpen())
+            {
+                double half = size / 2.0;
+                dc.DrawEllipse(disc, new Pen(ink, size / 16.0), new Point(half, half), half - size / 24.0, half - size / 24.0);
+                Rect b = pin.Bounds;
+                double scale = size * 0.62 / Math.Max(b.Width, b.Height);
+                var fit = new TransformGroup();
+                fit.Children.Add(new TranslateTransform(-(b.X + b.Width / 2), -(b.Y + b.Height / 2)));
+                fit.Children.Add(new ScaleTransform(scale, scale));
+                fit.Children.Add(new TranslateTransform(half, half));
+                dc.PushTransform(fit);
+                dc.DrawGeometry(ink, null, pin);
+            }
+            var bitmap = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bitmap));
+            using var memory = new MemoryStream();
+            png.Save(memory);
+            images.Add(memory.ToArray());
+        }
+
+        // An .ico is a small directory followed by the pictures, here stored as PNG.
+        using var writer = new BinaryWriter(File.Create(path));
+        writer.Write((short)0); writer.Write((short)1); writer.Write((short)sizes.Length);
+        int offset = 6 + 16 * sizes.Length;
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            writer.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i])); writer.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i]));
+            writer.Write((byte)0); writer.Write((byte)0);
+            writer.Write((short)1); writer.Write((short)32);
+            writer.Write(images[i].Length); writer.Write(offset);
+            offset += images[i].Length;
+        }
+        foreach (byte[] image in images) writer.Write(image);
+        return 0;
+    }
+
     /// <summary>--snapshot-panel out.png markers|menu|settings [x y] : renders a side panel to a PNG.</summary>
     private static int SnapshotPanel(string[] args)
     {
@@ -285,11 +339,18 @@ public static class Program
 
         UIElement content = args[2] switch
         {
-            "markers" => new MarkersPanel(s.Markers),
+            "markers" => new MarkersPanel(s.Markers, s.Custom),
+            "mapmenu" => new MapMenu(s, 0, 0, null, () => { }, () => { }),
             "settings" => PanelParts.Scroll(new SettingsPanel(s)),
             _ => new MenuPanel(s),
         };
-        SavePng(Ui.Panel(content), 400, args[2] == "settings" ? 1500 : 1080, args[1]);
+        if (args[2] == "mapmenu")
+        {
+            content.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            SavePng((FrameworkElement)content, (int)Math.Ceiling(content.DesiredSize.Width), (int)Math.Ceiling(content.DesiredSize.Height), args[1]);
+            return 0;
+        }
+        SavePng(Ui.Panel(content), 400, args[2] == "settings" ? 1700 : 1080, args[1]);
         return 0;
     }
 }

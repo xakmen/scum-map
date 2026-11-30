@@ -1,6 +1,8 @@
-using System;
+﻿using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -29,14 +31,83 @@ public sealed class SidePanelWindow : Window
     /// <summary>Shows the panel at a rectangle given in physical screen pixels.</summary>
     public void ShowAt(int x, int y, int width, int height)
     {
-        if (hwnd == IntPtr.Zero)
-        {
-            hwnd = new WindowInteropHelper(this).EnsureHandle();
-            long ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
-            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW));
-        }
+        if (hwnd == IntPtr.Zero) hwnd = FullMapWindow.Quiet(this);
         Show();
         Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, x, y, width, height, Native.SWP_NOACTIVATE);
+    }
+}
+
+/// <summary>The menu a right-click on the map opens: route to the point, or put one of the user's own markers there.</summary>
+public sealed class MapMenu : Border
+{
+    public MapMenu(Services s, double x, double y, UserMarker? own, Action close, Action reopen)
+    {
+        Config cfg = s.Cfg;
+        int colour = Math.Clamp(cfg.UserMarkerColor, 0, UserIcons.Colors.Length - 1);
+        var stack = new StackPanel { Width = 234 };
+
+        stack.Children.Add(Ui.Button("Маршрут сюди", () => { s.Nav.SetTarget(x, y); close(); }, accent: true));
+        if (own is not null)
+        {
+            Border remove = Ui.Button($"Видалити мітку «{UserMarkers.Label(own)}»", () => { s.Custom.Remove(own); close(); });
+            remove.Margin = new Thickness(0, 4, 0, 0);
+            stack.Children.Add(remove);
+        }
+
+        TextBlock title = PanelParts.SubHeader($"Поставити мітку · {s.Custom.Active.Name}");
+        title.Margin = new Thickness(2, 10, 2, 4);
+        stack.Children.Add(title);
+
+        var colours = new UniformGrid { Rows = 1, Margin = new Thickness(0, 0, 0, 6) };
+        for (int i = 0; i < UserIcons.Colors.Length; i++)
+        {
+            int index = i;
+            var swatch = new Border
+            {
+                Height = 18, Margin = new Thickness(2), Background = UserIcons.Colors[i].Fill, Cursor = Cursors.Hand,
+                BorderBrush = i == colour ? Brushes.White : Ui.Line, BorderThickness = new Thickness(i == colour ? 2.5 : 1),
+            };
+            swatch.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                cfg.UserMarkerColor = index;
+                cfg.Save();
+                reopen();
+            };
+            colours.Children.Add(swatch);
+        }
+        stack.Children.Add(colours);
+
+        TextBlock name = Ui.Label(" ", 14, Ui.Dim);
+        name.HorizontalAlignment = HorizontalAlignment.Center;
+        var icons = new UniformGrid { Columns = 6 };
+        foreach ((string key, string label, _) in UserIcons.All)
+        {
+            var cell = new Border
+            {
+                Padding = new Thickness(4), Background = Brushes.Transparent, Cursor = Cursors.Hand,
+                Child = new Image { Source = UserIcons.Badge(key, colour), Width = 31, Height = 31 },
+            };
+            cell.MouseEnter += (_, _) => { cell.Background = Ui.CellHover; name.Text = label; };
+            cell.MouseLeave += (_, _) => { cell.Background = Brushes.Transparent; name.Text = " "; };
+            cell.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                s.Custom.Add(key, colour, x, y);
+                close();
+            };
+            icons.Children.Add(cell);
+        }
+        stack.Children.Add(icons);
+        stack.Children.Add(name);
+
+        Child = stack;
+        Padding = new Thickness(6);
+        Background = Ui.Make(0xFF, 0x12, 0x13, 0x14);
+        BorderBrush = Ui.Dim;
+        BorderThickness = new Thickness(1);
+        HorizontalAlignment = HorizontalAlignment.Left;
+        VerticalAlignment = VerticalAlignment.Top;
     }
 }
 
@@ -44,21 +115,34 @@ public sealed class SidePanelWindow : Window
 /// The full map: a window covering the game's map square while its map screen is
 /// open, with a panel in the free space on either side. None of them takes
 /// keyboard focus, so the game keeps receiving the keys.
+///
+/// The map lives in one of two windows. Zoomed in, it is this ordinary opaque window, which
+/// draws fast. Zoomed all the way out it moves into a see-through one and leaves its own
+/// picture out, so the game's map (with its traders, loot zones and drops) shows through
+/// and only the markers, the route and the player are drawn over it.
 /// </summary>
 public sealed class FullMapWindow : Window
 {
+    private readonly Services services;
     private readonly Config cfg;
     private readonly SidePanelWindow markersPanel, menuPanel;
-    private IntPtr hwnd;
+    private readonly Window glass;
+    private readonly Grid root = new();
+    private IntPtr hwnd, glassHwnd;
     private Native.RECT game;
+    private MapMenu? menu;
+    private bool hostQueued;
 
     public FullMapView View { get; }
+    /// <summary>True from ShowOver until HideMap, whichever of the two windows holds the map.</summary>
+    public bool IsShown { get; private set; }
 
     public FullMapWindow(Services s, MapLayers layers)
     {
+        services = s;
         cfg = s.Cfg;
-        View = new FullMapView(cfg, layers, s.Player, s.Markers, s.Nav);
-        markersPanel = new SidePanelWindow(new MarkersPanel(s.Markers));
+        View = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+        markersPanel = new SidePanelWindow(new MarkersPanel(s.Markers, s.Custom));
         menuPanel = new SidePanelWindow(new MenuPanel(s));
 
         Title = "SCUM Map — full";
@@ -69,6 +153,18 @@ public sealed class FullMapWindow : Window
         ShowInTaskbar = false;
         ShowActivated = false;
 
+        glass = new Window
+        {
+            Title = "SCUM Map — markers",
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            Topmost = true,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+
         // Small tabs in the top corners fold the side panels away and back.
         Border markersTab = Ui.Button("Мітки", () => Toggle(markersPanel, v => cfg.ShowMarkersPanel = v), size: 14);
         markersTab.HorizontalAlignment = HorizontalAlignment.Left;
@@ -77,23 +173,35 @@ public sealed class FullMapWindow : Window
         menuTab.HorizontalAlignment = HorizontalAlignment.Right;
         menuTab.VerticalAlignment = VerticalAlignment.Top;
 
-        var root = new Grid();
         root.Children.Add(View);
         root.Children.Add(markersTab);
         root.Children.Add(menuTab);
         Content = root;
 
-        IsVisibleChanged += (_, _) =>
+        View.MenuRequested += OpenMenu;
+        View.Pressed += CloseMenu;
+        // Not at once: the view may be in the middle of handling the wheel that caused it.
+        View.FitChanged += () =>
         {
-            if (IsVisible) return;
-            markersPanel.Hide();
-            menuPanel.Hide();
+            if (hostQueued) return;
+            hostQueued = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => { hostQueued = false; UpdateHost(); });
         };
         Closed += (_, _) =>
         {
+            glass.Close();
             markersPanel.Close();
             menuPanel.Close();
         };
+    }
+
+    /// <summary>Gives a window its handle and makes it one that never takes focus or shows in Alt+Tab.</summary>
+    internal static IntPtr Quiet(Window window)
+    {
+        IntPtr handle = new WindowInteropHelper(window).EnsureHandle();
+        long ex = Native.GetWindowLongPtr(handle, Native.GWL_EXSTYLE).ToInt64();
+        Native.SetWindowLongPtr(handle, Native.GWL_EXSTYLE, new IntPtr(ex | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW));
+        return handle;
     }
 
     private void Toggle(SidePanelWindow panel, Action<bool> remember)
@@ -109,24 +217,56 @@ public sealed class FullMapWindow : Window
     {
         if (hwnd == IntPtr.Zero)
         {
-            hwnd = new WindowInteropHelper(this).EnsureHandle();
-            long ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
-            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW));
+            hwnd = Quiet(this);
+            glassHwnd = Quiet(glass);
         }
 
-        Show();
         // The game draws its map as a square as tall as the window, centred horizontally
         // (x 420..1500 at 1920x1080). Cover exactly that. Sized in physical pixels straight
         // from the game's window, so DPI scaling cannot skew it.
-        if (target != IntPtr.Zero && Native.GetWindowRect(target, out Native.RECT r) && r.Right > r.Left)
-        {
-            game = r;
-            (int x, int y, int side) = Square();
-            Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, x, y, side, side, Native.SWP_NOACTIVATE);
-        }
+        if (target != IntPtr.Zero && Native.GetWindowRect(target, out Native.RECT r) && r.Right > r.Left) game = r;
+
+        // The view comes back as it was left: same zoom, same place.
+        bool wasFitted = View.AtFit;
+        IsShown = true;
+        UpdateHost();
         PlacePanels();
-        // Fit once the new size has been laid out.
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, View.Fit);
+        // Once the size has been laid out: a fitted view is fitted to it, a zoomed one only kept inside it.
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, wasFitted ? View.Fit : View.KeepView);
+    }
+
+    /// <summary>Takes the map and its panels off the screen.</summary>
+    public void HideMap()
+    {
+        if (!IsShown) return;
+        IsShown = false;
+        CloseMenu();
+        Hide();
+        glass.Hide();
+        markersPanel.Hide();
+        menuPanel.Hide();
+    }
+
+    /// <summary>Puts the map into the window that suits the zoom: see-through when fitted, opaque otherwise.</summary>
+    private void UpdateHost()
+    {
+        if (!IsShown || hwnd == IntPtr.Zero) return;
+        bool through = cfg.GameMapWhenZoomedOut && View.AtFit;
+        Window to = through ? glass : this, from = through ? this : glass;
+        if (!ReferenceEquals(to.Content, root))
+        {
+            from.Content = null;
+            to.Content = root;
+        }
+        if (View.SeeThrough != through) View.SeeThrough = through;
+
+        to.Show();
+        if (game.Right > game.Left)
+        {
+            (int x, int y, int side) = Square();
+            Native.SetWindowPos(through ? glassHwnd : hwnd, Native.HWND_TOPMOST, x, y, side, side, Native.SWP_NOACTIVATE);
+        }
+        from.Hide();
     }
 
     private (int X, int Y, int Side) Square()
@@ -136,13 +276,34 @@ public sealed class FullMapWindow : Window
         return (game.Left + (width - side) / 2, game.Top + (height - side) / 2, side);
     }
 
+    // ---- Right-click menu ----
+
+    private void OpenMenu(Point at, double x, double y, UserMarker? own)
+    {
+        CloseMenu();
+        menu = new MapMenu(services, x, y, own, CloseMenu, () => OpenMenu(at, x, y, own));
+        menu.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        // The first button lands under the pointer: a second click there routes at once.
+        double left = Math.Clamp(at.X - 60, 4, Math.Max(4, root.ActualWidth - menu.DesiredSize.Width - 4));
+        double top = Math.Clamp(at.Y - 20, 4, Math.Max(4, root.ActualHeight - menu.DesiredSize.Height - 4));
+        menu.Margin = new Thickness(left, top, 0, 0);
+        root.Children.Add(menu);
+    }
+
+    private void CloseMenu()
+    {
+        if (menu is null) return;
+        root.Children.Remove(menu);
+        menu = null;
+    }
+
     /// <summary>
     /// Puts the panels in the free strips beside the map square. When the game window leaves
     /// no room there (a square or portrait window), they overlap the map's own edges instead.
     /// </summary>
     private void PlacePanels()
     {
-        if (!IsVisible || game.Right <= game.Left) return;
+        if (!IsShown || game.Right <= game.Left) return;
         double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         (int x, int y, int side) = Square();
         int free = x - game.Left;
@@ -172,7 +333,10 @@ public sealed class SettingsWindow : Window
         Border header = Ui.Header("Налаштування");
         DockPanel.SetDock(header, Dock.Top);
         root.Children.Add(header);
-        root.Children.Add(PanelParts.Scroll(new SettingsPanel(s)));
+        var body = new StackPanel();
+        body.Children.Add(new GroupNamesBox(s.Custom)); // typing works here, unlike on the map's panels
+        body.Children.Add(new SettingsPanel(s));
+        root.Children.Add(PanelParts.Scroll(body));
         Content = root;
     }
 }
