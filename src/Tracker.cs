@@ -91,6 +91,14 @@ public sealed class Tracker : IDisposable
             return;
         }
 
+        // Inventory, map, menus: the pointer is out, and a text box may have the keyboard
+        // (renaming an item, a search field). The key would be typed into it, so stay quiet.
+        if (inGameUi)
+        {
+            sendsWithoutReply = 0;
+            return;
+        }
+
         // Win+key would be a system shortcut; skip this round.
         if (Native.IsDown(Native.VK_LWIN) || Native.IsDown(Native.VK_RWIN)) return;
 
