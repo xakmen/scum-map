@@ -417,6 +417,15 @@ public sealed class MapView : FrameworkElement
         if (!HasFix) return;
         if (WaypointLabel is string toTarget)
             DrawPill(dc, Text(toTarget, 15, Ui.Accent, dip), s / 2, s * 0.13);
+        else if (Nav?.JustArrived == true)
+        {
+            DrawPill(dc, Text("ВИ ПРИБУЛИ", 16, Ui.Good, dip), s / 2, s * 0.13);
+            if (Nav.LastTrip is Trip trip && trip.Metres > 1)
+            {
+                DrawPill(dc, Text($"{trip.DistanceText} · {trip.TimeText}", 13, Brushes.White, dip), s / 2, s * 0.13 + 22);
+                DrawPill(dc, Text($"середня {trip.AverageText}", 13, Brushes.White, dip), s / 2, s * 0.13 + 42);
+            }
+        }
         string bottom = string.Create(CultureInfo.InvariantCulture,
             $"{SectorCode(cfg, sampleX, sampleY)}  {sampleX / 100:0} / {sampleY / 100:0}");
         DrawPill(dc, Text(bottom, 14, Brushes.White, dip), s / 2, s * 0.85);

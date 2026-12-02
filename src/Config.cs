@@ -62,6 +62,14 @@ public sealed class Config
     public double SpeedOffRoadKmh { get; set; } = 8;
     public double SpeedWaterKmh { get; set; } = 1.5;
     public double SpeedWalkKmh { get; set; } = 7;
+    /// <summary>
+    /// The player's own usual pace on foot and at the wheel, measured as they move (0 = not measured yet).
+    /// Travel time is worked out from these; the speeds above only tell the route search which roads to prefer.
+    /// </summary>
+    /// <summary>Reaching the navigation target takes it off the map.</summary>
+    public bool ClearTargetOnArrival { get; set; } = true;
+    public double LearnedWalkKmh { get; set; } = 0;
+    public double LearnedDriveKmh { get; set; } = 0;
     /// <summary>"vehicle" routes along roads; "walk" points straight at the target.</summary>
     public string NavMode { get; set; } = "vehicle";
 

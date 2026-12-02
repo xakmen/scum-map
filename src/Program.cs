@@ -24,6 +24,7 @@ public static class Program
         if (args.Length >= 2 && args[0] == "--bench") return Bench(args);
         if (args.Length >= 2 && args[0] == "--make-icon") return MakeIcon(args[1]);
         if (args.Length >= 2 && args[0] == "--show-full") return ShowFullTest(args[1]);
+        if (args.Length >= 2 && args[0] == "--arrive") return ArriveTest(args[1]);
         if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
         if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
@@ -275,6 +276,58 @@ public static class Program
                 $"zoom x{zoom}: {watch.Elapsed.TotalMilliseconds / frames:0.00} ms per full redraw, all {s.Markers.Count} markers enabled"));
         }
         File.WriteAllText(args[1], sb.ToString());
+        return 0;
+    }
+
+    /// <summary>--arrive outDir : drives a made-up player to a target and saves what the arrival looks like.</summary>
+    private static int ArriveTest(string outDir)
+    {
+        // The run saves settings as it goes (target, measured pace); the real file is put back afterwards.
+        byte[]? realSettings = File.Exists(Config.FilePath) ? File.ReadAllBytes(Config.FilePath) : null;
+        Config cfg = Config.Load();
+        cfg.NavMode = "walk";
+        cfg.ClearTargetOnArrival = true;
+        Services s = MakeServices(cfg, out MapLayers layers);
+        double x = 245000, y = 595000;
+        s.Player.SetStatus(TrackerStatus.Tracking);
+        s.Player.AddSample(new Location(x, y, 0, 90));
+        double? keepX = cfg.WaypointX, keepY = cfg.WaypointY;
+        var report = new StringBuilder();
+        try
+        {
+            s.Nav.SetTarget(x + 30000, y); // 300 m away
+            var panel = new MenuPanel(s);
+            for (int i = 0; i < 14 && s.Nav.HasTarget; i++)
+            {
+                x += 2500; // 25 m a second: 90 km/h
+                s.Player.AddSample(new Location(x, y, 0, 90));
+                Pump(1.05);
+                report.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                    $"step {i}: left {s.Nav.StraightMetres:0} m, pace {s.Nav.PaceKmh:0} km/h, target {s.Nav.HasTarget}, arrived {s.Nav.JustArrived}"));
+            }
+            Trip? trip = s.Nav.LastTrip;
+            report.AppendLine(trip is null ? "no trip" : $"trip: {trip.DistanceText}, {trip.TimeText}, avg {trip.AverageText}, max {trip.MaxText}");
+
+            SavePng(s.Player, 320, 320, Path.Combine(outDir, "arrive-mini.png"));
+            var full = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+            full.Measure(new Size(1080, 1080));
+            full.Arrange(new Rect(0, 0, 1080, 1080));
+            full.Fit();
+            full.ZoomAtPlayer(10);
+            SavePng(full, 1080, 1080, Path.Combine(outDir, "arrive-full.png"));
+            Pump(1.5);
+            SavePng(full, 1080, 1080, Path.Combine(outDir, "arrive-full.png"));
+            panel.Measure(new Size(400, 700));
+            SavePng(Ui.Panel(panel), 400, 700, Path.Combine(outDir, "arrive-panel.png"));
+        }
+        catch (Exception e)
+        {
+            report.AppendLine(e.ToString());
+        }
+        cfg.WaypointX = keepX;
+        cfg.WaypointY = keepY;
+        if (realSettings is not null) File.WriteAllBytes(Config.FilePath, realSettings);
+        File.WriteAllText(Path.Combine(outDir, "arrive.txt"), report.ToString());
         return 0;
     }
 

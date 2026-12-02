@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,6 +7,18 @@ using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace ScumMap;
+
+/// <summary>What a finished trip to the target came to.</summary>
+public sealed record Trip(double Metres, double Seconds, double MovingSeconds, double MaxKmh)
+{
+    /// <summary>Average speed while actually moving; stops do not drag it down.</summary>
+    public double AverageKmh => MovingSeconds > 1 ? Metres / MovingSeconds * 3.6 : 0;
+
+    public string DistanceText => MapView.FormatDistance(Metres);
+    public string TimeText => Navigator.FormatTime(Seconds);
+    public string AverageText => string.Create(CultureInfo.InvariantCulture, $"{AverageKmh:0} км/год");
+    public string MaxText => string.Create(CultureInfo.InvariantCulture, $"{MaxKmh:0} км/год");
+}
 
 /// <summary>
 /// Keeps a route from the player to the navigation target: computes it in the
@@ -40,7 +52,7 @@ public sealed class Navigator
         this.cfg = cfg;
         this.grid = grid;
         timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) => Update();
+        timer.Tick += (_, _) => { Measure(); CheckArrival(); Update(); };
         timer.Start();
     }
 
@@ -48,8 +60,44 @@ public sealed class Navigator
     public bool IsWalk => cfg.NavMode == "walk";
     public bool HasTarget => cfg.WaypointX is not null && cfg.WaypointY is not null;
 
+    // ---- Arrival: reaching the target takes it off the map ----
+
+    private const double ArriveMetres = 30, ArmMetres = 60, NoticeSeconds = 12;
+    private double tripStartedAt = -1, tripMetres, tripMoving, tripMaxKmh;
+
+    /// <summary>The trip that ended with the last arrival; forgotten when a new target is set.</summary>
+    public Trip? LastTrip { get; private set; }
+    private bool armed;
+    private DateTime arrivedAt = DateTime.MinValue;
+
+    /// <summary>True for a few seconds after the target was reached, for a "you have arrived" notice.</summary>
+    public bool JustArrived => (DateTime.UtcNow - arrivedAt).TotalSeconds < NoticeSeconds;
+
+    private void CheckArrival()
+    {
+        if (!cfg.ClearTargetOnArrival || StraightMetres is not double left) return;
+        // Only a target that was further away than this counts: one set under one's feet stays put.
+        if (left > ArmMetres) armed = true;
+        if (!armed || left > ArriveMetres) return;
+
+        arrivedAt = DateTime.UtcNow;
+        double took = tripStartedAt < 0 ? 0 : clock.Elapsed.TotalSeconds - tripStartedAt;
+        LastTrip = new Trip(tripMetres, took, tripMoving, tripMaxKmh);
+        tripStartedAt = -1;
+        ClearTarget();
+        // One more redraw once the notice has had its time.
+        var done = new DispatcherTimer { Interval = TimeSpan.FromSeconds(NoticeSeconds + 0.2) };
+        done.Tick += (_, _) => { done.Stop(); Changed?.Invoke(); };
+        done.Start();
+    }
+
     public void SetTarget(double x, double y)
     {
+        armed = false;
+        arrivedAt = DateTime.MinValue;
+        LastTrip = null;
+        tripStartedAt = clock.Elapsed.TotalSeconds;
+        tripMetres = tripMoving = tripMaxKmh = 0;
         cfg.WaypointX = x;
         cfg.WaypointY = y;
         cfg.Save();
@@ -163,7 +211,82 @@ public sealed class Navigator
     }
 
     public double? RemainingMetres => Route is null ? null : Route.TotalMetres - Route.MetresAt[nearest];
-    public double? RemainingSeconds => Route is null ? null : Route.TotalSeconds - Route.SecondsAt[nearest];
+
+    // ---- The player's own pace: travel time comes from how fast they really move ----
+
+    private const double DrivingFromKmh = 25, DefaultDriveKmh = 45;
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private (double X, double Y)? lastPlace;
+    private double lastAt, pace, stillFor = double.MaxValue, lastSavedAt;
+
+    /// <summary>True while the player has moved within the last few seconds.</summary>
+    public bool Moving => stillFor < 10 && pace > 0.6;
+
+    /// <summary>
+    /// The speed travel time is worked out from: the pace of the last seconds while moving,
+    /// otherwise the usual pace measured earlier for the current mode.
+    /// </summary>
+    public double PaceKmh
+    {
+        get
+        {
+            if (Moving) return pace * 3.6;
+            if (IsWalk) return cfg.LearnedWalkKmh > 0 ? cfg.LearnedWalkKmh : cfg.SpeedWalkKmh;
+            return cfg.LearnedDriveKmh > 0 ? cfg.LearnedDriveKmh : DefaultDriveKmh;
+        }
+    }
+
+    /// <summary>Once a second: how far the player got since the last look.</summary>
+    private void Measure()
+    {
+        double now = clock.Elapsed.TotalSeconds;
+        if (Player?.Invoke() is not (double x, double y))
+        {
+            lastPlace = null;
+            return;
+        }
+        if (lastPlace is (double lx, double ly))
+        {
+            double dt = now - lastAt;
+            if (dt < 0.5) return;
+            double speed = Math.Sqrt((x - lx) * (x - lx) + (y - ly) * (y - ly)) / 100 / dt; // m/s
+            if (dt > 5 || speed > 80)
+            {
+                // A gap in the tracking or a teleport says nothing about the pace.
+            }
+            else if (speed > 0.6)
+            {
+                stillFor = 0;
+                pace = pace <= 0 ? speed : pace + (speed - pace) * (1 - Math.Exp(-dt / 12));
+                Learn(speed * 3.6, dt, now);
+                if (HasTarget)
+                {
+                    // A target that was already there when the program started: its trip begins now.
+                    if (tripStartedAt < 0) { tripStartedAt = now - dt; tripMetres = tripMoving = tripMaxKmh = 0; }
+                    tripMetres += speed * dt;
+                    tripMoving += dt;
+                    // The smoothed pace, so that one jittery second does not set a record.
+                    tripMaxKmh = Math.Max(tripMaxKmh, pace * 3.6);
+                }
+            }
+            else if (stillFor < double.MaxValue / 2) stillFor += dt;
+        }
+        lastPlace = (x, y);
+        lastAt = now;
+    }
+
+    /// <summary>Folds a moment of movement into the usual pace, on foot or at the wheel by how fast it was.</summary>
+    private void Learn(double kmh, double dt, double now)
+    {
+        double share = 1 - Math.Exp(-dt / 180);
+        if (kmh >= DrivingFromKmh)
+            cfg.LearnedDriveKmh = cfg.LearnedDriveKmh <= 0 ? kmh : cfg.LearnedDriveKmh + (kmh - cfg.LearnedDriveKmh) * share;
+        else if (kmh >= 3)
+            cfg.LearnedWalkKmh = cfg.LearnedWalkKmh <= 0 ? kmh : cfg.LearnedWalkKmh + (kmh - cfg.LearnedWalkKmh) * share;
+        if (now - lastSavedAt < 120) return;
+        lastSavedAt = now;
+        cfg.Save();
+    }
 
     /// <summary>Distance and time still to go, by road or straight depending on the mode; null without a target.</summary>
     public (double Metres, double Seconds)? Remaining
@@ -171,9 +294,8 @@ public sealed class Navigator
         get
         {
             if (StraightMetres is not double straight) return null;
-            if (!IsWalk && RemainingMetres is double metres && RemainingSeconds is double seconds) return (metres, seconds);
-            double kmh = IsWalk ? cfg.SpeedWalkKmh : cfg.SpeedOffRoadKmh;
-            return (straight, straight / (Math.Max(kmh, 0.1) / 3.6));
+            double metres = !IsWalk && RemainingMetres is double byRoad ? byRoad : straight;
+            return (metres, metres / (Math.Max(PaceKmh, 0.5) / 3.6));
         }
     }
 

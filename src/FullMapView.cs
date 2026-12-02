@@ -347,7 +347,40 @@ public sealed class FullMapView : FrameworkElement
             if (player.WaypointLabel is string toTarget) me += "   ·   ДО ТОЧКИ: " + toTarget;
             MapView.DrawPill(dc, MapView.Text(me, 13, Brushes.White, dip), w / 2, h - 46);
         }
+        if (nav.JustArrived) DrawArrival(dc, w, h, dip);
     }
+
+    /// <summary>For a few seconds after reaching the target: a card with what the trip came to.</summary>
+    private void DrawArrival(DrawingContext dc, double w, double h, double dip)
+    {
+        FormattedText title = MapView.Text("ВИ ПРИБУЛИ", 30, Ui.Good, dip);
+        var lines = new System.Collections.Generic.List<FormattedText>();
+        if (nav.LastTrip is Trip trip && trip.Metres > 1)
+        {
+            lines.Add(MapView.Text($"ШЛЯХ  {trip.DistanceText}     ЧАС  {trip.TimeText}", 16, Brushes.White, dip));
+            lines.Add(MapView.Text($"СЕРЕДНЯ  {trip.AverageText}     МАКС.  {trip.MaxText}", 16, Brushes.White, dip));
+        }
+        double width = title.Width, height = title.Height + 6;
+        foreach (FormattedText line in lines)
+        {
+            width = Math.Max(width, line.Width);
+            height += line.Height + 4;
+        }
+        var box = new Rect(w / 2 - width / 2 - 22, h * 0.14, width + 44, height + 22);
+        dc.DrawRectangle(ArrivalShade, ArrivalEdge, box);
+        dc.DrawRectangle(Ui.Good, null, new Rect(box.X, box.Y, box.Width, 4));
+        double y = box.Y + 12;
+        dc.DrawText(title, new Point(w / 2 - title.Width / 2, y));
+        y += title.Height + 6;
+        foreach (FormattedText line in lines)
+        {
+            dc.DrawText(line, new Point(w / 2 - line.Width / 2, y));
+            y += line.Height + 4;
+        }
+    }
+
+    private static readonly Brush ArrivalShade = Ui.Make(0xEE, 0x12, 0x13, 0x14);
+    private static readonly Pen ArrivalEdge = MapView.FrozenPen(Color.FromRgb(0x4A, 0x4C, 0x50), 1);
 
     private void DrawOverlay()
     {

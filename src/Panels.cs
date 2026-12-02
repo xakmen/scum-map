@@ -405,8 +405,10 @@ public sealed class NavPanel : StackPanel
 {
     private readonly Services s;
     private readonly Segmented mode;
-    private readonly TextBlock fromCode, fromCoords, toCode, toCoords, bigTime, bigDistance, hint;
-    private readonly Border clear, summary;
+    private readonly TextBlock fromCode, fromCoords, toCode, toCoords, bigTime, bigDistance, hint, paceText;
+    private readonly Border clear, summary, tripCard;
+    private readonly StackPanel tripBody;
+    private Trip? shownTrip;
     private readonly Grid bar;
     private readonly StackPanel legend, nearest;
     private DateTime lastNearest = DateTime.MinValue;
@@ -448,12 +450,25 @@ public sealed class NavPanel : StackPanel
         summaryBody.Children.Add(big);
         summaryBody.Children.Add(bar);
         summaryBody.Children.Add(legend);
+        paceText = Ui.Label("", 13, Ui.Dim);
+        paceText.Margin = new Thickness(0, 6, 0, 0);
+        summaryBody.Children.Add(paceText);
         summary = new Border
         {
             Background = Ui.Cell, BorderBrush = Ui.Line, BorderThickness = new Thickness(1),
             Padding = new Thickness(12, 6, 12, 10), Margin = new Thickness(0, 8, 0, 0), Child = summaryBody,
         };
         Children.Add(summary);
+
+        // What the last trip came to; stays until the next target is set.
+        tripBody = new StackPanel();
+        tripCard = new Border
+        {
+            Background = Ui.Cell, BorderBrush = Ui.Good, BorderThickness = new Thickness(0, 4, 0, 0),
+            Padding = new Thickness(12, 6, 12, 10), Margin = new Thickness(0, 8, 0, 0), Child = tripBody,
+            Visibility = Visibility.Collapsed,
+        };
+        Children.Add(tripCard);
 
         Children.Add(PanelParts.SubHeader("Найближчі мітки"));
         nearest = new StackPanel();
@@ -535,12 +550,37 @@ public sealed class NavPanel : StackPanel
         }
         else
         {
-            toCode.Text = "ТОЧКУ НЕ ЗАДАНО";
+            toCode.Text = s.Nav.JustArrived ? "ВИ ПРИБУЛИ" : "ТОЧКУ НЕ ЗАДАНО";
             toCoords.Text = "";
         }
 
         RefreshSummary();
+        RefreshTrip(hasTarget);
         if ((DateTime.UtcNow - lastNearest).TotalSeconds >= 3) RefreshNearest();
+    }
+
+    private void RefreshTrip(bool hasTarget)
+    {
+        Trip? trip = hasTarget ? null : s.Nav.LastTrip;
+        tripCard.Visibility = trip is null ? Visibility.Collapsed : Visibility.Visible;
+        if (trip is null || ReferenceEquals(trip, shownTrip)) { shownTrip = trip; return; }
+        shownTrip = trip;
+
+        tripBody.Children.Clear();
+        tripBody.Children.Add(Ui.Label("ВИ ПРИБУЛИ", 24, Ui.Good, bold: true));
+        var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2, Margin = new Thickness(0, 4, 0, 0) };
+        foreach ((string name, string value) in new[]
+        {
+            ("Шлях", trip.DistanceText), ("Час", trip.TimeText),
+            ("Середня швидкість", trip.AverageText), ("Найбільша", trip.MaxText),
+        })
+        {
+            var cell = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+            cell.Children.Add(Ui.Label(name.ToUpperInvariant(), 12, Ui.Dim));
+            cell.Children.Add(Ui.Label(value, 20, Ui.Text, bold: true));
+            grid.Children.Add(cell);
+        }
+        tripBody.Children.Add(grid);
     }
 
     private void RefreshSummary()
@@ -553,6 +593,8 @@ public sealed class NavPanel : StackPanel
         summary.Visibility = Visibility.Visible;
         bigTime.Text = Navigator.FormatTime(seconds);
         bigDistance.Text = MapView.FormatDistance(metres);
+        paceText.Text = string.Create(CultureInfo.InvariantCulture,
+            $"{(s.Nav.Moving ? "за вашою швидкістю зараз" : "за вашою звичною швидкістю")}: {s.Nav.PaceKmh:0} км/год");
 
         var parts = new List<(string Name, double Metres, Brush Color)>();
         Route? route = s.Nav.IsWalk ? null : s.Nav.Route;
@@ -656,11 +698,29 @@ public sealed class SettingsPanel : StackPanel
         Children.Add(new CheckRow("Замінювати ігрову карту своєю", cfg.FullMapEnabled, on => Set(() => cfg.FullMapEnabled = on)));
         Children.Add(new CheckRow("На повному віддаленні — карта гри з мітками", cfg.GameMapWhenZoomedOut, on => Set(() => cfg.GameMapWhenZoomedOut = on)));
 
-        Children.Add(PanelParts.SubHeader("Швидкість для маршруту"));
-        Children.Add(new SliderRow("Асфальт", 20, 120, cfg.SpeedPavedKmh, 5, v => $"{v:0} км/год", v => Set(() => cfg.SpeedPavedKmh = v)));
-        Children.Add(new SliderRow("Ґрунтовка", 10, 90, cfg.SpeedDirtKmh, 5, v => $"{v:0} км/год", v => Set(() => cfg.SpeedDirtKmh = v)));
-        Children.Add(new SliderRow("Бездоріжжя", 3, 40, cfg.SpeedOffRoadKmh, 1, v => $"{v:0} км/год", v => Set(() => cfg.SpeedOffRoadKmh = v)));
-        Children.Add(new SliderRow("Пішки", 3, 15, cfg.SpeedWalkKmh, 1, v => $"{v:0} км/год", v => Set(() => cfg.SpeedWalkKmh = v)));
+        Children.Add(PanelParts.SubHeader("Маршрут"));
+        Children.Add(new CheckRow("Знімати точку, коли прибули", cfg.ClearTargetOnArrival, on => Set(() => cfg.ClearTargetOnArrival = on)));
+        TextBlock paceNote = Ui.Label("Час рахується за вашою справжньою швидкістю: поки рухаєтесь — за поточною, "
+            + "коли стоїте — за звичною для обраного режиму. Програма вимірює її сама.", 13, Ui.Dim);
+        paceNote.TextWrapping = TextWrapping.Wrap;
+        paceNote.TextTrimming = TextTrimming.None;
+        paceNote.Margin = new Thickness(8, 0, 8, 2);
+        Children.Add(paceNote);
+        TextBlock learned = Ui.Label(string.Create(CultureInfo.InvariantCulture,
+            $"Звична швидкість: пішки {(cfg.LearnedWalkKmh > 0 ? $"{cfg.LearnedWalkKmh:0} км/год" : "ще не виміряно")}, "
+            + $"на машині {(cfg.LearnedDriveKmh > 0 ? $"{cfg.LearnedDriveKmh:0} км/год" : "ще не виміряно")}"), 13);
+        learned.TextWrapping = TextWrapping.Wrap;
+        learned.TextTrimming = TextTrimming.None;
+        learned.Margin = new Thickness(8, 2, 8, 0);
+        Children.Add(learned);
+        Border forget = Ui.Button("Виміряти заново", () =>
+        {
+            cfg.LearnedWalkKmh = cfg.LearnedDriveKmh = 0;
+            learned.Text = "Звична швидкість: пішки ще не виміряно, на машині ще не виміряно";
+            s.SettingsChanged();
+        }, size: 13);
+        forget.Margin = new Thickness(8, 6, 8, 0);
+        Children.Add(forget);
 
         Children.Add(PanelParts.SubHeader("Оновлення"));
         TextBlock version = Ui.Label($"Версія {Updater.Current}", 14, Ui.Dim);
