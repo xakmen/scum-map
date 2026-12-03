@@ -143,6 +143,9 @@ public sealed class Tracker : IDisposable
         if (hwnd == IntPtr.Zero) return false;
         Native.GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == 0) return false;
+        // This program's own name begins like the game's ("ScumMap"). With one of its windows in front
+        // (a text box in a panel, the settings) the copy key would be typed into it and letters taken for game keys.
+        if (pid == (uint)Environment.ProcessId) return false;
         if (pid == cachedPid) return cachedPidIsGame;
 
         bool isGame = false;
