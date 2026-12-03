@@ -32,6 +32,8 @@ public sealed class Tracker : IDisposable
     /// <summary>Raised when the game opens or closes a screen with a mouse pointer.</summary>
     public event Action<bool>? GameUiChanged;
     public bool GameUiOpen { get; private set; }
+    /// <summary>Tells whether the pointer is out because of the map screen, where the location key is still safe to press.</summary>
+    public Func<bool>? MapOpen { get; set; }
     /// <summary>Raised when the game's window becomes or stops being the foreground one.</summary>
     public event Action<bool>? FocusChanged;
     public bool GameFocused { get; private set; }
@@ -101,7 +103,9 @@ public sealed class Tracker : IDisposable
 
         // Inventory, map, menus: the pointer is out, and a text box may have the keyboard
         // (renaming an item, a search field). The key would be typed into it, so stay quiet.
-        if (inGameUi)
+        // The map screen is the exception: nothing is typed there, and a passenger
+        // looking at the map still wants to see the car move.
+        if (inGameUi && MapOpen?.Invoke() != true)
         {
             sendsWithoutReply = 0;
             return;

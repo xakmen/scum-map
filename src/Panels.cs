@@ -686,6 +686,11 @@ public sealed class SettingsPanel : StackPanel
         Children.Add(new CheckRow("Обертати карту за поглядом (стрілка завжди вгору)", cfg.RotateMinimap, on => Set(() => cfg.RotateMinimap = on)));
         Children.Add(new CheckRow("Показувати мітки", cfg.MarkersOnMinimap, on => Set(() => cfg.MarkersOnMinimap = on)));
         Children.Add(new CheckRow("Ховати в інвентарі та меню гри", cfg.HideWhenCursorVisible, on => Set(() => cfg.HideWhenCursorVisible = on)));
+        Children.Add(new CheckRow("Малювати процесором (без лагів у грі)", cfg.SoftwareRendering, on => Set(() =>
+        {
+            cfg.SoftwareRendering = on;
+            RenderOptions.ProcessRenderMode = on ? System.Windows.Interop.RenderMode.SoftwareOnly : System.Windows.Interop.RenderMode.Default;
+        })));
         Border move = Ui.Button("Пересунути мінікарту", () => s.MoveMinimap());
         move.Margin = new Thickness(8, 6, 8, 0);
         Children.Add(move);

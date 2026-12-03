@@ -23,7 +23,7 @@ public static class Program
         if (args.Length >= 3 && args[0] == "--snapshot-panel") return SnapshotPanel(args);
         if (args.Length >= 2 && args[0] == "--bench") return Bench(args);
         if (args.Length >= 2 && args[0] == "--make-icon") return MakeIcon(args[1]);
-        if (args.Length >= 2 && args[0] == "--show-full") return ShowFullTest(args[1]);
+        if (args.Length >= 2 && args[0] == "--show-full") return ShowFullTest(args[1], args.Length >= 3 && args[2] == "soft");
         if (args.Length >= 2 && args[0] == "--arrive") return ArriveTest(args[1]);
         if (args.Length >= 4 && args[0] == "--build-roads") return BuildRoads(args);
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
@@ -35,6 +35,9 @@ public static class Program
 
         Config cfg = Config.Load();
         if (!File.Exists(Config.FilePath)) cfg.Save(); // write the defaults so they can be edited
+
+        if (cfg.SoftwareRendering) RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        Log.Write(cfg, $"start: software rendering={cfg.SoftwareRendering}");
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         return app.Run(new MainWindow(cfg));
@@ -332,24 +335,41 @@ public static class Program
     }
 
     /// <summary>--show-full log.txt : opens the full map over the foreground window for a moment and reports which windows are up.</summary>
-    private static int ShowFullTest(string log)
+    private static int ShowFullTest(string log, bool soft)
     {
         var report = new StringBuilder();
         try
         {
+            if (soft) RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+            report.AppendLine($"software={soft} tier={RenderCapability.Tier >> 16}");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             Services s = MakeServices(Config.Load(), out MapLayers layers);
             var window = new FullMapWindow(s, layers);
+            report.AppendLine($"built in {watch.ElapsedMilliseconds} ms");
+            watch.Restart();
+            window.Prepare();
+            report.AppendLine($"prepared in {watch.ElapsedMilliseconds} ms");
+            watch.Restart();
             window.ShowOver(Native.GetForegroundWindow());
+            report.AppendLine($"first open {watch.ElapsedMilliseconds} ms");
             report.AppendLine("at once:  " + window.DebugState());
+            watch.Restart();
             Pump(1.5);
+            report.AppendLine($"pump 1.5 s took {watch.ElapsedMilliseconds} ms");
             report.AppendLine("settled:  " + window.DebugState());
+            watch.Restart();
             window.View.ZoomAtPlayer(4);
             Pump(1);
+            report.AppendLine($"zoom + pump 1 s took {watch.ElapsedMilliseconds} ms");
             report.AppendLine("zoomed:   " + window.DebugState());
             window.HideMap();
             report.AppendLine("hidden:   " + window.DebugState());
+            watch.Restart();
             window.ShowOver(Native.GetForegroundWindow());
+            report.AppendLine($"second open {watch.ElapsedMilliseconds} ms");
+            watch.Restart();
             Pump(1);
+            report.AppendLine($"pump 1 s took {watch.ElapsedMilliseconds} ms");
             report.AppendLine("reopened: " + window.DebugState());
             window.HideMap();
             window.Close();

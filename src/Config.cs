@@ -31,6 +31,11 @@ public sealed class Config
     public bool Locked { get; set; } = true;
     /// <summary>Hide the minimap while the game shows a mouse pointer (inventory, map, menus).</summary>
     public bool HideWhenCursorVisible { get; set; } = true;
+    /// <summary>
+    /// Draw on the processor rather than the graphics card. The game keeps the card busy,
+    /// and windows drawn through it then stall for seconds at a time.
+    /// </summary>
+    public bool SoftwareRendering { get; set; } = true;
     /// <summary>Writes key-press and reply counts to tracker.log next to the executable.</summary>
     public bool Debug { get; set; } = false;
 

@@ -96,6 +96,7 @@ public sealed class MainWindow : Window
         RegisterHotkeys();
 
         tracker = new Tracker(cfg, source);
+        tracker.MapOpen = () => fullMap.IsShown;
         tracker.Sample += view.AddSample;
         tracker.StatusChanged += view.SetStatus;
         tracker.GameUiChanged += open =>
