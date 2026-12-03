@@ -14,14 +14,17 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- Bump this for every release; the release tag must be "v" + this number. -->
-    <Version>0.2.4</Version>
+    <Version>0.3.0</Version>
     <!-- GitHub repository the program updates itself from. -->
     <UpdateRepo>xakmen/scum-map</UpdateRepo>
+    <!-- Server behind the groups (see server/); config.json can name another. -->
+    <PartyServer>https://scum-map-party.xakmen-ua.workers.dev</PartyServer>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <AssemblyMetadata Include="UpdateRepo" Value="$(UpdateRepo)" />
+    <AssemblyMetadata Include="PartyServer" Value="$(PartyServer)" />
   </ItemGroup>
 
   <ItemGroup>

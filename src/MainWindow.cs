@@ -42,10 +42,13 @@ public sealed class MainWindow : Window
         var custom = new UserMarkers(cfg);
         custom.Changed += view.InvalidateVisual;
         view.Custom = custom;
+        var party = new Party(cfg);
+        party.Moved += view.InvalidateVisual;
+        view.Party = party;
 
         services = new Services
         {
-            Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = view, Updater = new Updater(cfg),
+            Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = view, Updater = new Updater(cfg), Party = party,
         };
         services.SettingsChanged = ApplySettings;
         services.MoveMinimap = () => { if (cfg.Locked) ToggleLock(); };
@@ -98,6 +101,7 @@ public sealed class MainWindow : Window
         tracker = new Tracker(cfg, source);
         tracker.MapOpen = () => fullMap.IsShown;
         tracker.Sample += view.AddSample;
+        tracker.Sample += services.Party.Report;
         tracker.StatusChanged += view.SetStatus;
         tracker.GameUiChanged += open =>
         {
@@ -119,6 +123,7 @@ public sealed class MainWindow : Window
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, fullMap.Prepare);
         services.Updater.Changed += OnUpdaterChanged;
         if (cfg.AutoCheckUpdates && Updater.IsValidRepo(services.Updater.Repo)) _ = services.Updater.CheckAsync();
+        services.Party.Resume();
     }
 
     /// <summary>Applies changed settings to everything that is already on screen.</summary>
@@ -394,6 +399,7 @@ public sealed class MainWindow : Window
             for (int id = HotkeyToggle; id <= HotkeyZoomOut; id++) Native.UnregisterHotKey(source.Handle, id);
         }
         tracker?.Dispose();
+        services.Party.Dispose();
         fullMapCheck?.Stop();
         saveSoon.Stop();
         settingsWindow?.Close();

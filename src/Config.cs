@@ -98,6 +98,19 @@ public sealed class Config
     /// <summary>Index of the colour last picked for a new marker.</summary>
     public int UserMarkerColor { get; set; } = 0;
 
+    // --- Group: friends who see each other on the map ---
+    /// <summary>Address of the group server; empty uses the one built into the program.</summary>
+    public string PartyServer { get; set; } = "";
+    /// <summary>Code of the group the program is in; it goes back into it when started.</summary>
+    public string PartyCode { get; set; } = "";
+    /// <summary>The name and arrow colour the others see.</summary>
+    public string PartyName { get; set; } = "";
+    public int PartyColor { get; set; } = -1;
+    /// <summary>Tell the group where the player is; off, the player only watches.</summary>
+    public bool PartyShare { get; set; } = true;
+    /// <summary>Random, made once: lets the server tell this program reconnecting from a newcomer. Never shown to others.</summary>
+    public string PartyKey { get; set; } = "";
+
     // --- Updates ---
     /// <summary>GitHub repository "owner/name" to update from; empty uses the one built into the program.</summary>
     public string UpdateRepo { get; set; } = "";
@@ -130,6 +143,9 @@ public sealed class Config
     }
 
     private bool saveDisabled;
+
+    /// <summary>Default settings that are never written to disk, for developer checks.</summary>
+    public static Config Unsaved() => new() { saveDisabled = true };
 
     public void Save()
     {

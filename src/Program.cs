@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -29,6 +29,7 @@ public static class Program
         if (args.Length >= 6 && args[0] == "--route") return RouteTest(args);
         if (args.Length >= 3 && args[0] == "--apply-update-test") return ApplyUpdateTest(args);
         if (args.Length >= 3 && args[0] == "--check-update") return CheckUpdateTest(args);
+        if (args.Length >= 3 && args[0] == "--party-test") return PartyTest(args[1], args[2]);
 
         using var single = new Mutex(initiallyOwned: true, "ScumMap.SingleInstance", out bool isFirst);
         if (!isFirst) return 0;
@@ -176,6 +177,137 @@ public static class Program
         return 0;
     }
 
+    /// <summary>
+    /// --party-test http://server outDir : three copies of the group client talk through a real server
+    /// (a local "wrangler dev" or the deployed one); writes what happened and pictures of the result.
+    /// </summary>
+    private static int PartyTest(string server, string outDir)
+    {
+        // Awaits must come back to this thread, as they do inside the running program.
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        Directory.CreateDirectory(outDir);
+        var sb = new StringBuilder();
+        int failed = 0;
+        void Check(string what, bool pass)
+        {
+            if (!pass) failed++;
+            sb.AppendLine($"{(pass ? "PASS" : "FAIL")}  {what}");
+        }
+        bool Wait(Func<bool> until, double seconds = 8)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            while (!until() && watch.Elapsed.TotalSeconds < seconds) Pump(0.05);
+            return until();
+        }
+        Config Settings(string name, int color)
+        {
+            Config c = Config.Unsaved();
+            c.PartyServer = server;
+            c.PartyName = name;
+            c.PartyColor = color;
+            return c;
+        }
+
+        try
+        {
+            Config mine = Settings("Я", 4);
+            Services s = MakeServices(mine, out MapLayers layers);
+            Party me = s.Party;
+            var anna = new Party(Settings("Анна", 0));
+            var borys = new Party(Settings("Борис", 2));
+
+            _ = me.CreateAsync();
+            Check("group made and joined", Wait(() => me.State == PartyState.Online) && me.Code is { Length: 6 });
+            sb.AppendLine($"      code {me.Code}");
+            string code = me.Code ?? "";
+
+            anna.Join(code.ToLowerInvariant());
+            borys.Join(" " + code[..3] + "-" + code[3..] + " ");
+            Check("two friends joined (lower case, with a dash)", Wait(() => anna.State == PartyState.Online && borys.State == PartyState.Online));
+            Check("everyone sees the two others", Wait(() => me.Members.Count == 2 && anna.Members.Count == 2 && borys.Members.Count == 2));
+            Check("names and colours arrive", me.Members.Any(m => m.Name == "Анна" && m.Color == 0) && me.Members.Any(m => m.Name == "Борис" && m.Color == 2));
+
+            double x = -109043, y = -337618;
+            s.Player.SetStatus(TrackerStatus.Tracking);
+            s.Player.AddSample(new Location(x, y, 0, 40));
+            me.Report(new Location(x, y, 0, 40));
+            anna.Report(new Location(x + 9000, y + 4000, 0, 200));   // 100 m away
+            borys.Report(new Location(x - 150000, y + 90000, 0, null)); // far off: a pointer on the minimap's rim
+            PartyMember? Seen(Party by, string name) => by.Members.FirstOrDefault(m => m.Name == name);
+            Check("positions arrive", Wait(() => Seen(me, "Анна") is { HasPosition: true } && Seen(me, "Борис") is { HasPosition: true }
+                && Seen(anna, "Я") is { HasPosition: true }));
+            Check("position is exact", Seen(me, "Анна") is PartyMember a0 && Math.Abs(a0.X - (x + 9000)) < 1 && Math.Abs(a0.Y - (y + 4000)) < 1);
+            Check("heading from yaw", Seen(me, "Анна")?.Heading is not null);
+            Check("no heading without yaw while still", Seen(me, "Борис") is { Heading: null });
+
+            // A newcomer learns at once where everyone is, without waiting for them to move.
+            var late = new Party(Settings("Пізній", 5));
+            late.Join(code);
+            Check("newcomer gets known positions with the welcome", Wait(() => late.Members.Count == 3 && late.Members.All(m => m.HasPosition)));
+            late.Leave();
+            Check("leaving is seen", Wait(() => me.Members.Count == 2));
+
+            // Anna walks east for a few seconds; the picture of her should follow.
+            for (int i = 1; i <= 4; i++)
+            {
+                Pump(1.05);
+                anna.Report(new Location(x + 9000 - i * 600, y + 4000, 0, 200));
+            }
+            Check("movement followed", Wait(() => Seen(me, "Анна") is PartyMember a1 && Math.Abs(a1.X - (x + 9000 - 2400)) < 700, 3));
+
+            SavePng(s.Player, 320, 320, Path.Combine(outDir, "party-mini.png"));
+            var full = new FullMapView(mine, layers, s.Player, s.Markers, s.Custom, s.Nav, me);
+            full.Measure(new Size(1080, 1080));
+            full.Arrange(new Rect(0, 0, 1080, 1080));
+            full.Fit();
+            full.ZoomAtPlayer(12);
+            SavePng(full, 1080, 1080, Path.Combine(outDir, "party-full.png"));
+            Pump(2);
+            SavePng(s.Player, 320, 320, Path.Combine(outDir, "party-mini.png"));
+            SavePng(full, 1080, 1080, Path.Combine(outDir, "party-full.png"));
+            var panel = new PartyPanel(s);
+            SavePng(Ui.Panel(panel), 400, 620, Path.Combine(outDir, "party-panel.png"));
+            var menu = new MenuPanel(s);
+            SavePng(Ui.Panel(menu), 300, 300, Path.Combine(outDir, "party-tabs-narrow.png"));
+
+            borys.SetSharing(false);
+            Check("hiding is seen", Wait(() => Seen(me, "Борис") is { HasPosition: false }));
+            borys.SetSharing(true);
+            borys.Report(new Location(x, y, 0, null));
+            Check("sharing again is seen", Wait(() => Seen(me, "Борис") is { HasPosition: true }));
+
+            // Changing the name means coming in again; the others must not see a double.
+            anna.Rejoin();
+            Check("rejoin leaves no double", Wait(() => anna.State == PartyState.Online) && Wait(() => me.Members.Count == 2 && me.Members.Count(m => m.Name == "Анна") == 1));
+
+            var lost = new Party(Settings("Чужий", 1));
+            lost.Join("ZZZZZZ");
+            Check("unknown code is refused in words", Wait(() => lost.State == PartyState.Failed) && lost.Error.Length > 0 && lost.Code is null);
+            sb.AppendLine($"      \"{lost.Error}\"");
+
+            var nowhere = new Party(Settings("Офлайн", 1));
+            nowhere.Join("ABCDEF");
+            nowhere.Leave();
+            Check("leaving while connecting ends quietly", nowhere.State == PartyState.Off);
+
+            anna.Leave();
+            borys.Leave();
+            Check("everyone gone", Wait(() => me.Members.Count == 0));
+            me.Leave();
+
+            var entrance = new PartyPanel(s);
+            SavePng(Ui.Panel(entrance), 400, 420, Path.Combine(outDir, "party-entrance.png"));
+        }
+        catch (Exception e)
+        {
+            failed++;
+            sb.AppendLine(e.ToString());
+        }
+        sb.AppendLine(failed == 0 ? "ALL PASS" : $"{failed} FAILED");
+        File.WriteAllText(Path.Combine(outDir, "party.txt"), sb.ToString());
+        return failed;
+    }
+
     private static Services MakeServices(Config cfg, out MapLayers layers)
     {
         layers = new MapLayers(cfg, Dispatcher.CurrentDispatcher);
@@ -189,7 +321,9 @@ public static class Program
         // Dev runs keep their markers apart from the real ones.
         var custom = new UserMarkers(cfg, Path.Combine(Path.GetTempPath(), "scum-map-dev-markers.json"));
         mini.Custom = custom;
-        return new Services { Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = mini, Updater = new Updater(cfg) };
+        var party = new Party(cfg);
+        mini.Party = party;
+        return new Services { Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = mini, Updater = new Updater(cfg), Party = party };
     }
 
     /// <summary>Lets background work (tile loading, routing) finish while keeping the dispatcher alive.</summary>
@@ -238,7 +372,7 @@ public static class Program
         FrameworkElement view = s.Player;
         if (full)
         {
-            var fullView = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+            var fullView = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav, s.Party);
             view = fullView;
             fullView.Measure(new Size(size, size));
             fullView.Arrange(new Rect(0, 0, size, size));
@@ -261,7 +395,7 @@ public static class Program
         Services s = MakeServices(cfg, out MapLayers layers);
         s.Markers.SetEnabledQuietly(all: true);
         s.Player.AddSample(new Location(-109043, -337618, 0, 40));
-        var view = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+        var view = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav, s.Party);
         view.Measure(new Size(1080, 1080));
         view.Arrange(new Rect(0, 0, 1080, 1080));
 
@@ -312,7 +446,7 @@ public static class Program
             report.AppendLine(trip is null ? "no trip" : $"trip: {trip.DistanceText}, {trip.TimeText}, avg {trip.AverageText}, max {trip.MaxText}");
 
             SavePng(s.Player, 320, 320, Path.Combine(outDir, "arrive-mini.png"));
-            var full = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+            var full = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav, s.Party);
             full.Measure(new Size(1080, 1080));
             full.Arrange(new Rect(0, 0, 1080, 1080));
             full.Fit();
@@ -448,6 +582,7 @@ public static class Program
             "markers" => new MarkersPanel(s.Markers, s.Custom),
             "mapmenu" => new MapMenu(s, 0, 0, null, () => { }, () => { }),
             "settings" => PanelParts.Scroll(new SettingsPanel(s)),
+            "party" => PanelParts.Scroll(new PartyPanel(s)),
             _ => new MenuPanel(s),
         };
         if (content is MarkersPanel panel) panel.Groups.UnfoldAll();

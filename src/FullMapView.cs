@@ -23,6 +23,7 @@ public sealed class FullMapView : FrameworkElement
     private readonly MarkerStore markers;
     private readonly UserMarkers custom;
     private readonly Navigator nav;
+    private readonly Party party;
     private readonly DrawingVisual mapLayer = new(), overlay = new();
 
     private double centreX, centreY; // world point at the middle of the view
@@ -59,8 +60,9 @@ public sealed class FullMapView : FrameworkElement
     private static readonly Brush Film = Ui.Make(0x01, 0, 0, 0);
     private static readonly Pen GridPen = MapView.FrozenPen(Color.FromArgb(0x90, 0, 0, 0), 1.5);
 
-    public FullMapView(Config cfg, MapLayers layers, MapView player, MarkerStore markers, UserMarkers custom, Navigator nav)
+    public FullMapView(Config cfg, MapLayers layers, MapView player, MarkerStore markers, UserMarkers custom, Navigator nav, Party party)
     {
+        this.party = party;
         this.cfg = cfg;
         this.layers = layers;
         this.player = player;
@@ -77,6 +79,7 @@ public sealed class FullMapView : FrameworkElement
         custom.Changed += RequestMap;
         nav.Changed += RequestMap;
         player.PlayerMoved += RequestMap;
+        party.Moved += RequestMap;
         IsVisibleChanged += (_, _) => RequestMap();
     }
 
@@ -336,6 +339,7 @@ public sealed class FullMapView : FrameworkElement
             }
             MapView.DrawWaypoint(dc, target, 8);
         }
+        party.Draw(dc, ToScreen, w, h, 1.2, dip);
         if (player.HasFix)
             MapView.DrawPlayer(dc, ToScreen(player.PlayerX, player.PlayerY), player.Heading, 1.4);
         dc.Pop();

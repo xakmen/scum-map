@@ -1,6 +1,8 @@
 bin/
 obj/
 dist/
+node_modules/
+.wrangler/
 
 # Map imagery and extracted data come from the release package, not from git.
 tiles/

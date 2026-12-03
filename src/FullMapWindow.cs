@@ -141,7 +141,7 @@ public sealed class FullMapWindow : Window
     {
         services = s;
         cfg = s.Cfg;
-        View = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav);
+        View = new FullMapView(cfg, layers, s.Player, s.Markers, s.Custom, s.Nav, s.Party);
         markersPanel = new SidePanelWindow(new MarkersPanel(s.Markers, s.Custom));
         menuPanel = new SidePanelWindow(new MenuPanel(s));
 
@@ -364,11 +364,26 @@ public sealed class SettingsWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = new SolidColorBrush(Color.FromRgb(0x12, 0x13, 0x14));
 
+        // The group is here too: a code is easier to paste and to copy with the game out of the way.
+        var settings = new SettingsPanel(s);
+        var party = new PartyPanel(s) { Visibility = Visibility.Collapsed };
+        var pages = new Grid();
+        pages.Children.Add(settings);
+        pages.Children.Add(party);
+        var tabs = new Segmented(new[] { ("settings", "Налаштування"), ("party", "Група") }, "settings", key =>
+        {
+            settings.Visibility = key == "settings" ? Visibility.Visible : Visibility.Collapsed;
+            party.Visibility = key == "party" ? Visibility.Visible : Visibility.Collapsed;
+        });
+        tabs.Margin = new Thickness(8, 8, 8, 0);
+
         var root = new DockPanel { LastChildFill = true };
-        Border header = Ui.Header("Налаштування");
+        Border header = Ui.Header("SCUM Map");
         DockPanel.SetDock(header, Dock.Top);
+        DockPanel.SetDock(tabs, Dock.Top);
         root.Children.Add(header);
-        root.Children.Add(PanelParts.Scroll(new SettingsPanel(s)));
+        root.Children.Add(tabs);
+        root.Children.Add(PanelParts.Scroll(pages));
         Content = root;
     }
 }

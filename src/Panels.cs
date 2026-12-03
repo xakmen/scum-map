@@ -814,24 +814,27 @@ public sealed class SettingsPanel : StackPanel
     }
 }
 
-/// <summary>Right panel of the full map: navigation and settings behind two tabs.</summary>
+/// <summary>Right panel of the full map: navigation, the group and settings behind three tabs.</summary>
 public sealed class MenuPanel : DockPanel
 {
     public MenuPanel(Services s)
     {
         LastChildFill = true;
         var nav = new NavPanel(s);
+        var party = new PartyPanel(s) { Visibility = Visibility.Collapsed };
         var settings = new SettingsPanel(s) { Visibility = Visibility.Collapsed };
         var pages = new Grid();
         pages.Children.Add(nav);
+        pages.Children.Add(party);
         pages.Children.Add(settings);
 
         Border header = Ui.Header("Навігатор");
-        var tabs = new Segmented(new[] { ("nav", "Навігація"), ("settings", "Налаштування") }, "nav", key =>
+        var tabs = new Segmented(new[] { ("nav", "Маршрут"), ("party", "Група"), ("settings", "Налаштування") }, "nav", key =>
         {
             nav.Visibility = key == "nav" ? Visibility.Visible : Visibility.Collapsed;
+            party.Visibility = key == "party" ? Visibility.Visible : Visibility.Collapsed;
             settings.Visibility = key == "settings" ? Visibility.Visible : Visibility.Collapsed;
-            ((TextBlock)((Grid)header.Child).Children[0]).Text = key == "nav" ? "НАВІГАТОР" : "НАЛАШТУВАННЯ";
+            ((TextBlock)((Grid)header.Child).Children[0]).Text = key switch { "nav" => "НАВІГАТОР", "party" => "ГРУПА", _ => "НАЛАШТУВАННЯ" };
             if (key == "nav") nav.Refresh();
         });
         tabs.Margin = new Thickness(8, 8, 8, 0);
@@ -841,5 +844,291 @@ public sealed class MenuPanel : DockPanel
         Children.Add(header);
         Children.Add(tabs);
         Children.Add(PanelParts.Scroll(pages));
+    }
+}
+/// <summary>
+/// A text box that also works in the never-focused map panels: the first click hands it the
+/// keyboard (see Typing), Enter, Esc or a click elsewhere takes the text and gives the keyboard back.
+/// </summary>
+internal sealed class TextField : TextBox
+{
+    private readonly Action<string> commit;
+    private Action? release;
+
+    /// <summary>Called after the text was taken because Enter was pressed.</summary>
+    public Action? Entered { get; set; }
+
+    public TextField(string text, int maxLength, Action<string> commit, double size = 16)
+    {
+        this.commit = commit;
+        Text = text;
+        MaxLength = maxLength;
+        FontFamily = Ui.Font;
+        FontSize = size;
+        Background = Ui.Cell;
+        Foreground = Ui.Text;
+        CaretBrush = Ui.Text;
+        BorderBrush = Ui.Line;
+        Padding = new Thickness(6, 3, 6, 3);
+        VerticalContentAlignment = VerticalAlignment.Center;
+
+        PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (release is not null) return; // already typing: the click places the caret
+            release = Typing.Begin(this);
+            e.Handled = true;
+        };
+        GotKeyboardFocus += (_, _) => BorderBrush = Ui.Accent;
+        LostKeyboardFocus += (_, _) => Finish();
+        KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Enter or Key.Escape)) return;
+            e.Handled = true;
+            Finish();
+            if (e.Key == Key.Enter) Entered?.Invoke();
+        };
+    }
+
+    public void Finish()
+    {
+        Action? done = release;
+        release = null;
+        BorderBrush = Ui.Line;
+        commit(Text);
+        done?.Invoke();
+    }
+}
+
+/// <summary>
+/// The group: make one or join one by its code, see who is in it and how far away they are,
+/// and choose the name and arrow colour the others see.
+/// </summary>
+public sealed class PartyPanel : StackPanel
+{
+    private readonly Services s;
+    private readonly Party party;
+    private readonly StackPanel body = new(), list = new();
+    private readonly List<Border> swatches = new();
+    private string typedCode = "";
+    private bool rebuildQueued;
+    private DateTime lastList = DateTime.MinValue;
+
+    public PartyPanel(Services s)
+    {
+        this.s = s;
+        party = s.Party;
+        Margin = new Thickness(8, 8, 8, 12);
+        Children.Add(body);
+        Children.Add(BuildProfile());
+
+        // Not at once: the change may come from one of this panel's own text boxes losing the keyboard.
+        party.Changed += () =>
+        {
+            if (rebuildQueued) return;
+            rebuildQueued = true;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Normal, () => { rebuildQueued = false; Build(); });
+        };
+        party.Moved += () =>
+        {
+            if (!IsVisible || (DateTime.UtcNow - lastList).TotalSeconds < 1) return;
+            BuildList();
+        };
+        IsVisibleChanged += (_, _) => { if (IsVisible) BuildList(); };
+        Build();
+    }
+
+    private static TextBlock Note(string text, Brush? brush = null)
+    {
+        TextBlock note = Ui.Label(text, 13, brush ?? Ui.Dim);
+        note.TextWrapping = TextWrapping.Wrap;
+        note.TextTrimming = TextTrimming.None;
+        note.Margin = new Thickness(2, 4, 2, 4);
+        return note;
+    }
+
+    private static TextBlock Title(string text)
+    {
+        TextBlock title = PanelParts.SubHeader(text);
+        title.Margin = new Thickness(0, 12, 0, 4);
+        return title;
+    }
+
+    /// <summary>For snapshots: redraws at once instead of on the next turn of the dispatcher.</summary>
+    public void Build()
+    {
+        body.Children.Clear();
+        if (party.Code is string code) BuildGroup(code);
+        else BuildEntrance();
+    }
+
+    /// <summary>Not in a group: make one, or type a friend's code.</summary>
+    private void BuildEntrance()
+    {
+        body.Children.Add(Note("Створіть групу й надішліть друзям її код — або введіть код, який надіслали вам. "
+            + "Усі в групі бачать одне одного на мінікарті та на повній карті."));
+
+        Border create = Ui.Button(party.Busy ? "Створюю…" : "Створити групу", () => _ = party.CreateAsync(), accent: true);
+        create.Margin = new Thickness(0, 6, 0, 0);
+        body.Children.Add(create);
+
+        body.Children.Add(Title("Приєднатись за кодом"));
+        var box = new TextField(typedCode, 12, text => typedCode = text, size: 20) { CharacterCasing = CharacterCasing.Upper };
+        void Join()
+        {
+            box.Finish();
+            party.Join(typedCode);
+        }
+        box.Entered = Join;
+        Border join = Ui.Button("Приєднатись", Join);
+        join.Margin = new Thickness(6, 0, 0, 0);
+        var row = new DockPanel();
+        DockPanel.SetDock(join, Dock.Right);
+        row.Children.Add(join);
+        row.Children.Add(box);
+        body.Children.Add(row);
+
+        if (party.Error.Length > 0) body.Children.Add(Note(party.Error, Ui.Bad));
+    }
+
+    /// <summary>In a group: its code to pass on, the connection, who is here.</summary>
+    private void BuildGroup(string code)
+    {
+        body.Children.Add(Title("Код групи"));
+        TextBlock big = Ui.Label(code, 34, Ui.Accent, bold: true);
+        Border? copy = null;
+        copy = Ui.Button("Копіювати", () =>
+        {
+            try
+            {
+                Clipboard.SetDataObject(code, copy: true);
+                ((TextBlock)copy!.Child).Text = "СКОПІЙОВАНО";
+            }
+            catch (System.Runtime.InteropServices.COMException) { /* clipboard busy: the code is on screen anyway */ }
+        }, size: 13);
+        copy.VerticalAlignment = VerticalAlignment.Center;
+        var top = new DockPanel();
+        DockPanel.SetDock(copy, Dock.Right);
+        top.Children.Add(copy);
+        top.Children.Add(big);
+        body.Children.Add(top);
+
+        (string text, Brush brush) = party.State switch
+        {
+            PartyState.Online => ("● З'єднано", Ui.Good),
+            PartyState.Reconnecting => ("● Зв'язок втрачено, з'єднуюсь знову…", Ui.Accent),
+            PartyState.Failed => ("● " + party.Error, Ui.Bad),
+            _ => ("● З'єднуюсь…", Ui.Accent),
+        };
+        body.Children.Add(Note(text, brush));
+
+        var share = new CheckRow("Показувати групі, де я", s.Cfg.PartyShare, party.SetSharing);
+        share.Margin = new Thickness(-8, 2, -8, 0);
+        body.Children.Add(share);
+
+        body.Children.Add(list);
+        BuildList();
+
+        Border leave = Ui.Button("Вийти з групи", party.Leave);
+        leave.Margin = new Thickness(0, 10, 0, 0);
+        body.Children.Add(leave);
+    }
+
+    private void BuildList()
+    {
+        lastList = DateTime.UtcNow;
+        list.Children.Clear();
+        if (party.Code is null) return;
+        list.Children.Add(Title($"Учасники · {party.Members.Count + 1}"));
+        list.Children.Add(Row(Party.ColorOf(s.Cfg.PartyColor), s.Cfg.PartyName + " (ви)",
+            s.Cfg.PartyShare ? "" : "позицію приховано", null));
+
+        foreach (PartyMember m in party.Members)
+        {
+            string where = !m.HasPosition ? "без позиції"
+                : party.IsStale(m) ? "немає сигналу"
+                : MapView.SectorCode(s.Cfg, m.X, m.Y) + (s.Player.HasFix
+                    ? " · " + MapView.FormatDistance(Math.Sqrt(Math.Pow(m.X - s.Player.PlayerX, 2) + Math.Pow(m.Y - s.Player.PlayerY, 2)) / 100)
+                    : "");
+            list.Children.Add(Row(Party.ColorOf(m.Color), m.Name, where,
+                m.HasPosition ? () => s.Nav.SetTarget(m.X, m.Y) : null));
+        }
+        if (party.Members.Count == 0 && party.State == PartyState.Online)
+            list.Children.Add(Note("Поки що тут лише ви. Надішліть друзям код групи."));
+        else if (party.Members.Count > 0)
+            list.Children.Add(Note("Клацніть учасника, щоб прокласти маршрут туди, де він зараз."));
+    }
+
+    private static UIElement Row(Brush color, string name, string right, Action? onClick)
+    {
+        var dot = new Ellipse
+        {
+            Width = 12, Height = 12, Fill = color, Stroke = Brushes.Black, StrokeThickness = 1,
+            Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
+        };
+        TextBlock where = Ui.Label(right, 13, Ui.Accent, bold: true);
+        where.Margin = new Thickness(8, 0, 0, 0);
+        var row = new DockPanel();
+        DockPanel.SetDock(dot, Dock.Left);
+        DockPanel.SetDock(where, Dock.Right);
+        row.Children.Add(dot);
+        row.Children.Add(where);
+        row.Children.Add(Ui.Label(name, 15));
+
+        var item = new Border { Padding = new Thickness(8, 4, 8, 4), Background = Brushes.Transparent, Child = row };
+        if (onClick is null) return item;
+        item.Cursor = Cursors.Hand;
+        item.MouseEnter += (_, _) => item.Background = Ui.CellHover;
+        item.MouseLeave += (_, _) => item.Background = Brushes.Transparent;
+        item.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
+        return item;
+    }
+
+    /// <summary>The name and colour the others see. Built once, so typing a name survives the list changing.</summary>
+    private UIElement BuildProfile()
+    {
+        var profile = new StackPanel();
+        profile.Children.Add(Title("Ваше ім'я в групі"));
+        profile.Children.Add(new TextField(s.Cfg.PartyName, 24, text =>
+        {
+            text = text.Trim();
+            if (text.Length == 0 || text == s.Cfg.PartyName) return;
+            s.Cfg.PartyName = text;
+            s.Cfg.Save();
+            party.Rejoin(); // the group learns a name when its owner comes in
+            BuildList();
+        }));
+
+        profile.Children.Add(Title("Колір вашої стрілки для інших"));
+        var colours = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1 };
+        for (int i = 0; i < Party.Colors.Length; i++)
+        {
+            int index = i;
+            var swatch = new Border { Height = 20, Margin = new Thickness(2), Background = Party.Colors[i], Cursor = Cursors.Hand };
+            swatch.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                if (s.Cfg.PartyColor == index) return;
+                s.Cfg.PartyColor = index;
+                s.Cfg.Save();
+                PaintSwatches();
+                party.Rejoin();
+                BuildList();
+            };
+            swatches.Add(swatch);
+            colours.Children.Add(swatch);
+        }
+        PaintSwatches();
+        profile.Children.Add(colours);
+        return profile;
+    }
+
+    private void PaintSwatches()
+    {
+        for (int i = 0; i < swatches.Count; i++)
+        {
+            bool mine = i == s.Cfg.PartyColor;
+            swatches[i].BorderBrush = mine ? Brushes.White : Ui.Line;
+            swatches[i].BorderThickness = new Thickness(mine ? 2.5 : 1);
+        }
     }
 }

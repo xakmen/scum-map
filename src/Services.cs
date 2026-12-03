@@ -11,6 +11,7 @@ public sealed class Services
     public required Navigator Nav { get; init; }
     public required MapView Player { get; init; }
     public required Updater Updater { get; init; }
+    public required Party Party { get; init; }
 
     /// <summary>Call after changing a setting: applies it at once and saves shortly after.</summary>
     public Action SettingsChanged { get; set; } = () => { };

@@ -40,6 +40,8 @@ public sealed class MapView : FrameworkElement
 
     /// <summary>The user's own markers; drawn on the minimap as well.</summary>
     public UserMarkers? Custom { get; set; }
+    /// <summary>The friends in the group; drawn on the minimap as well.</summary>
+    public Party? Party { get; set; }
 
     public MapView(Config cfg, MapLayers layers, MarkerStore markers)
     {
@@ -244,6 +246,7 @@ public sealed class MapView : FrameworkElement
         if (HasFix)
         {
             DrawWaypointOnMinimap(dc, ToScreen, s);
+            Party?.Draw(dc, ToScreen, s, s, 0.85, dip, new Point(s / 2, s / 2), s / 2 - 12, turning ? turn : 0);
             DrawPlayer(dc, new Point(s / 2, s / 2), turning ? Heading - turn : Heading, 1);
         }
         if (turning)
@@ -378,11 +381,13 @@ public sealed class MapView : FrameworkElement
         }
     }
 
-    public static void DrawPlayer(DrawingContext dc, Point at, double? heading, double scale)
+    /// <param name="fill">The arrow's colour; the player's own yellow when left out.</param>
+    public static void DrawPlayer(DrawingContext dc, Point at, double? heading, double scale, Brush? fill = null)
     {
+        fill ??= ArrowFill;
         if (heading is not double angle)
         {
-            dc.DrawEllipse(ArrowFill, ArrowPen, at, 5 * scale, 5 * scale);
+            dc.DrawEllipse(fill, ArrowPen, at, 5 * scale, 5 * scale);
             return;
         }
 
@@ -397,7 +402,7 @@ public sealed class MapView : FrameworkElement
         dc.PushTransform(new TranslateTransform(at.X, at.Y));
         dc.PushTransform(new RotateTransform(angle));
         dc.PushTransform(new ScaleTransform(scale, scale));
-        dc.DrawGeometry(ArrowFill, ArrowPen, arrow);
+        dc.DrawGeometry(fill, ArrowPen, arrow);
         dc.Pop();
         dc.Pop();
         dc.Pop();
