@@ -1024,6 +1024,14 @@ public sealed class PartyPanel : StackPanel
         var share = new CheckRow("Показувати групі, де я", s.Cfg.PartyShare, party.SetSharing);
         share.Margin = new Thickness(-8, 2, -8, 0);
         body.Children.Add(share);
+        var routes = new CheckRow("Показувати маршрути друзів", s.Cfg.PartyRoutes, on =>
+        {
+            s.Cfg.PartyRoutes = on;
+            s.Cfg.Save();
+            party.RoutesSettingChanged();
+        });
+        routes.Margin = new Thickness(-8, 0, -8, 0);
+        body.Children.Add(routes);
 
         body.Children.Add(list);
         BuildList();
@@ -1049,6 +1057,8 @@ public sealed class PartyPanel : StackPanel
                 : MapView.SectorCode(s.Cfg, m.X, m.Y) + (s.Player.HasFix
                     ? " · " + MapView.FormatDistance(Math.Sqrt(Math.Pow(m.X - s.Player.PlayerX, 2) + Math.Pow(m.Y - s.Player.PlayerY, 2)) / 100)
                     : "");
+            // Where they are heading, when they have set a target.
+            if (m.HasPosition && m.TargetX is double tx && m.TargetY is double ty) where += " → " + MapView.SectorCode(s.Cfg, tx, ty);
             list.Children.Add(Row(Party.ColorOf(m.Color), m.Name, where,
                 m.HasPosition ? () => s.Nav.SetTarget(m.X, m.Y) : null));
         }

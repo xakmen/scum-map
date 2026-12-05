@@ -33,7 +33,8 @@ public sealed class MainWindow : Window
         var layers = new MapLayers(cfg, Dispatcher);
         var markers = new MarkerStore(cfg);
         view = new MapView(cfg, layers, markers);
-        var nav = new Navigator(cfg, RoadGrid.TryLoad(RoadGrid.DefaultPath))
+        RoadGrid? roads = RoadGrid.TryLoad(RoadGrid.DefaultPath);
+        var nav = new Navigator(cfg, roads)
         {
             Player = () => view.HasFix ? (view.PlayerX, view.PlayerY) : null,
         };
@@ -42,8 +43,9 @@ public sealed class MainWindow : Window
         var custom = new UserMarkers(cfg);
         custom.Changed += view.InvalidateVisual;
         view.Custom = custom;
-        var party = new Party(cfg);
+        var party = new Party(cfg, roads);
         party.Moved += view.InvalidateVisual;
+        nav.Changed += party.ShareTarget; // the group sees where the player is heading
         view.Party = party;
 
         services = new Services

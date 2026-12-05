@@ -213,8 +213,9 @@ public static class Program
             Config mine = Settings("Я", 4);
             Services s = MakeServices(mine, out MapLayers layers);
             Party me = s.Party;
-            var anna = new Party(Settings("Анна", 0));
-            var borys = new Party(Settings("Борис", 2));
+            Config annaSettings = Settings("Анна", 0), borysSettings = Settings("Борис", 2);
+            var anna = new Party(annaSettings);
+            var borys = new Party(borysSettings);
 
             _ = me.CreateAsync();
             Check("group made and joined", Wait(() => me.State == PartyState.Online) && me.Code is { Length: 6 });
@@ -274,12 +275,33 @@ public static class Program
             }
             Check("movement followed", Wait(() => Seen(me, "Анна") is PartyMember a1 && Math.Abs(a1.X - (x + 9000 - 2400)) < 700, 3));
 
+            // Everyone sees where the others are heading.
+            s.Nav.SetMode("vehicle");
+            s.Nav.SetTarget(x - 60000, y + 30000);
+            Check("my target reaches the others", Wait(() => Seen(anna, "Я") is { TargetX: double tx, TargetWalk: false } && Math.Abs(tx - (x - 60000)) < 1));
+            annaSettings.WaypointX = x - 20000;
+            annaSettings.WaypointY = y - 45000;
+            anna.ShareTarget();
+            borysSettings.WaypointX = x + 15000;
+            borysSettings.WaypointY = y + 20000;
+            borysSettings.NavMode = "walk";
+            borys.ShareTarget();
+            Check("the friends' targets arrive, with how they travel",
+                Wait(() => Seen(me, "Анна") is { TargetX: not null, TargetWalk: false } && Seen(me, "Борис") is { TargetX: not null, TargetWalk: true }));
+            Check("a driving friend's road route is worked out here", Wait(() => Seen(me, "Анна")?.Route is { Points.Length: > 2 }, 30));
+            Check("a walking friend gets no road route", Seen(me, "Борис")?.Route is null);
+            var later = new Party(Settings("Ще пізніший", 5));
+            later.Join(code);
+            Check("a newcomer hears of all three targets", Wait(() => later.Members.Count == 3 && later.Members.All(m => m.TargetX is not null)));
+            later.Leave();
+            Check("the newcomer leaves", Wait(() => me.Members.Count == 2));
+
             SavePng(s.Player, 320, 320, Path.Combine(outDir, "party-mini.png"));
             var full = new FullMapView(mine, layers, s.Player, s.Markers, s.Custom, s.Nav, me);
             full.Measure(new Size(1080, 1080));
             full.Arrange(new Rect(0, 0, 1080, 1080));
             full.Fit();
-            full.ZoomAtPlayer(12);
+            full.ZoomAtPlayer(5);
             SavePng(full, 1080, 1080, Path.Combine(outDir, "party-full.png"));
             Pump(2);
             SavePng(s.Player, 320, 320, Path.Combine(outDir, "party-mini.png"));
@@ -289,8 +311,12 @@ public static class Program
             var menu = new MenuPanel(s);
             SavePng(Ui.Panel(menu), 300, 300, Path.Combine(outDir, "party-tabs-narrow.png"));
 
+            annaSettings.WaypointX = annaSettings.WaypointY = null;
+            anna.ShareTarget();
+            Check("a target taken off is taken off for the others", Wait(() => Seen(me, "Анна") is { TargetX: null, Route: null }));
+
             borys.SetSharing(false);
-            Check("hiding is seen", Wait(() => Seen(me, "Борис") is { HasPosition: false }));
+            Check("hiding is seen, and takes the target along", Wait(() => Seen(me, "Борис") is { HasPosition: false, TargetX: null }));
             borys.SetSharing(true);
             borys.Report(new Location(x, y, 0, null));
             Check("sharing again is seen", Wait(() => Seen(me, "Борис") is { HasPosition: true }));
@@ -332,7 +358,8 @@ public static class Program
         layers = new MapLayers(cfg, Dispatcher.CurrentDispatcher);
         var markers = new MarkerStore(cfg);
         var mini = new MapView(cfg, layers, markers);
-        var nav = new Navigator(cfg, RoadGrid.TryLoad(RoadGrid.DefaultPath))
+        RoadGrid? roads = RoadGrid.TryLoad(RoadGrid.DefaultPath);
+        var nav = new Navigator(cfg, roads)
         {
             Player = () => mini.HasFix ? (mini.PlayerX, mini.PlayerY) : null,
         };
@@ -340,8 +367,9 @@ public static class Program
         // Dev runs keep their markers apart from the real ones.
         var custom = new UserMarkers(cfg, Path.Combine(Path.GetTempPath(), "scum-map-dev-markers.json"));
         mini.Custom = custom;
-        var party = new Party(cfg);
+        var party = new Party(cfg, roads);
         mini.Party = party;
+        nav.Changed += party.ShareTarget;
         return new Services { Cfg = cfg, Markers = markers, Custom = custom, Nav = nav, Player = mini, Updater = new Updater(cfg), Party = party };
     }
 

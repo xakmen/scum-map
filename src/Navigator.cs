@@ -26,7 +26,7 @@ public sealed record Trip(double Metres, double Seconds, double MovingSeconds, d
 /// </summary>
 public sealed class Navigator
 {
-    private const double OffRouteMetres = 60;
+    internal const double OffRouteMetres = 60;
 
     private readonly Config cfg;
     private readonly RoadGrid? grid;
@@ -192,7 +192,7 @@ public sealed class Navigator
     }
 
     /// <summary>Searches around the previous position first, so following the route is cheap.</summary>
-    private static int NearestIndex(Route route, double px, double py, int hint)
+    internal static int NearestIndex(Route route, double px, double py, int hint)
     {
         int bestIndex = hint;
         double best = double.MaxValue;

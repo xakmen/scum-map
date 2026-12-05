@@ -35,7 +35,18 @@ public sealed class PartyMember
     /// <summary>Degrees clockwise from map-up, or null while unknown.</summary>
     public double? Heading { get; internal set; }
 
+    /// <summary>Where they are heading, if they set a navigation target and share it.</summary>
+    public double? TargetX { get; internal set; }
+    public double? TargetY { get; internal set; }
+    /// <summary>On foot they go straight at the target; otherwise along the roads.</summary>
+    public bool TargetWalk { get; internal set; }
+
     internal double SampleX, SampleY, VelX, VelY, SampleTime;
+    // Their road route as worked out here, and how it is being followed.
+    internal Route? Route;
+    internal int Nearest;
+    internal (double X, double Y)? RoutedTo;
+    internal double RouteAskedAt = double.NegativeInfinity;
 }
 
 public enum PartyState { Off, Connecting, Online, Reconnecting, Failed }
@@ -107,6 +118,9 @@ public sealed class Party : IDisposable
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(12);
 
     private readonly Config cfg;
+    private readonly RoadGrid? grid;
+    private readonly DispatcherTimer routes;
+    private bool searching;
     private readonly List<PartyMember> members = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly DispatcherTimer frames;
@@ -142,9 +156,13 @@ public sealed class Party : IDisposable
 
     public string Server => (string.IsNullOrWhiteSpace(cfg.PartyServer) ? BuiltInServer : cfg.PartyServer).Trim().TrimEnd('/');
 
-    public Party(Config cfg)
+    /// <param name="grid">The road map, for drawing the others' routes; without it their targets get straight lines.</param>
+    public Party(Config cfg, RoadGrid? grid = null)
     {
         this.cfg = cfg;
+        this.grid = grid;
+        routes = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+        routes.Tick += (_, _) => UpdateRoutes();
         if (string.IsNullOrWhiteSpace(cfg.PartyKey)) cfg.PartyKey = Guid.NewGuid().ToString("N");
         if (cfg.PartyColor < 0 || cfg.PartyColor >= Colors.Length) cfg.PartyColor = Random.Shared.Next(Colors.Length);
         if (string.IsNullOrWhiteSpace(cfg.PartyName)) cfg.PartyName = "Гравець";
@@ -222,6 +240,8 @@ public sealed class Party : IDisposable
         socket = null;
         members.Clear();
         frames.Stop();
+        routes.Stop();
+        sentTarget = null;
     }
 
     private void Fail(string why)
@@ -385,7 +405,10 @@ public sealed class Party : IDisposable
                 }
                 Error = "";
                 Log.Write(cfg, $"group: in, {members.Count} others");
+                sentTarget = null;
+                routes.Start();
                 Set(PartyState.Online);
+                ShareTarget();
                 // The others should not wait for the next step to learn where we are.
                 if (latest is Location known && clock.Elapsed.TotalSeconds - latestAt < 5) Report(known);
                 break;
@@ -394,6 +417,12 @@ public sealed class Party : IDisposable
                 members.RemoveAll(o => o.Id == id);
                 Add(m);
                 Changed?.Invoke();
+                // The server keeps no targets: the newcomer hears of ours from us.
+                if (sentTarget is not null)
+                {
+                    sentTarget = null;
+                    ShareTarget();
+                }
                 break;
 
             case "leave":
@@ -403,6 +432,22 @@ public sealed class Party : IDisposable
             case "pos":
                 if (members.Find(o => o.Id == id) is PartyMember mover && Number(m, "x") is double px && Number(m, "y") is double py)
                     Place(mover, px, py, Number(m, "yaw"));
+                break;
+
+            case "nav":
+                if (members.Find(o => o.Id == id) is PartyMember heading)
+                {
+                    heading.TargetX = Number(m, "x");
+                    heading.TargetY = heading.TargetX is null ? null : Number(m, "y");
+                    if (heading.TargetY is null) heading.TargetX = null;
+                    heading.TargetWalk = m.TryGetProperty("mode", out JsonElement mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "walk";
+                    heading.Route = null;
+                    heading.RoutedTo = null;
+                    heading.RouteAskedAt = double.NegativeInfinity;
+                    UpdateRoutes();
+                    Changed?.Invoke();
+                    Moved?.Invoke();
+                }
                 break;
 
             case "hide":
@@ -532,7 +577,78 @@ public sealed class Party : IDisposable
         lastSentAt = double.NegativeInfinity;
         if (!on) Post(new JsonObject { ["t"] = "hide" });
         else if (latest is Location known && clock.Elapsed.TotalSeconds - latestAt < 5) Report(known);
+        ShareTarget();
         Changed?.Invoke();
+    }
+
+    // ---- Navigation targets: everyone sees where the others are heading ----
+
+    private (double X, double Y, bool Walk)? sentTarget; // what the group was last told
+
+    /// <summary>Tells the group the player's navigation target when it has changed. Call whenever it may have.</summary>
+    public void ShareTarget()
+    {
+        if (State != PartyState.Online) return;
+        (double X, double Y, bool Walk)? now = cfg.PartyShare && cfg.WaypointX is double x && cfg.WaypointY is double y
+            ? (x, y, cfg.NavMode == "walk")
+            : null;
+        if (now == sentTarget) return;
+        sentTarget = now;
+        Post(now is (double tx, double ty, bool walk)
+            ? new JsonObject { ["t"] = "nav", ["x"] = Math.Round(tx), ["y"] = Math.Round(ty), ["mode"] = walk ? "walk" : "vehicle" }
+            : new JsonObject { ["t"] = "nav" });
+    }
+
+    /// <summary>Call after the "show the others' routes" setting changed.</summary>
+    public void RoutesSettingChanged()
+    {
+        UpdateRoutes();
+        Moved?.Invoke();
+    }
+
+    /// <summary>
+    /// Once a second: works out, one at a time, the road routes of those who drive to a target, and
+    /// again when they leave the route. They find theirs from the same road map, so the two agree.
+    /// </summary>
+    private void UpdateRoutes()
+    {
+        if (!cfg.PartyRoutes || grid is null || searching || session is null) return;
+        double now = clock.Elapsed.TotalSeconds;
+        foreach (PartyMember m in members)
+        {
+            if (m.TargetX is not double tx || m.TargetY is not double ty || m.TargetWalk || !m.HasPosition)
+            {
+                m.Route = null;
+                m.RoutedTo = null;
+                continue;
+            }
+            if (m.Route is Route known && m.RoutedTo == (tx, ty))
+            {
+                m.Nearest = Navigator.NearestIndex(known, m.X, m.Y, m.Nearest);
+                (double nx, double ny) = known.Points[m.Nearest];
+                if (Math.Sqrt((nx - m.X) * (nx - m.X) + (ny - m.Y) * (ny - m.Y)) / 100 < Navigator.OffRouteMetres) continue;
+            }
+            if (now - m.RouteAskedAt < 5) continue;
+            m.RouteAskedAt = now;
+            _ = FindRouteAsync(m, tx, ty, session.Token);
+            return;
+        }
+    }
+
+    private async Task FindRouteAsync(PartyMember m, double tx, double ty, CancellationToken stop)
+    {
+        searching = true;
+        double fromX = m.X, fromY = m.Y;
+        double[] kmh = { cfg.SpeedOffRoadKmh, cfg.SpeedWaterKmh, cfg.SpeedDirtKmh, cfg.SpeedPavedKmh };
+        Route? found = null;
+        try { found = await Task.Run(() => Router.Find(grid!, cfg, fromX, fromY, tx, ty, kmh, stop)); }
+        catch (OperationCanceledException) { }
+        searching = false;
+        if (stop.IsCancellationRequested || !members.Contains(m) || m.TargetX != tx || m.TargetY != ty) return;
+        m.Route = found;
+        m.RoutedTo = (tx, ty);
+        m.Nearest = 0;
+        Moved?.Invoke();
     }
 
     // ---- Drawing ----
@@ -545,6 +661,46 @@ public sealed class Party : IDisposable
     public void Draw(DrawingContext dc, Func<double, double, Point> toScreen, double width, double height,
         double scale, double dip, Point? rimCentre = null, double rimReach = 0, double turned = 0)
     {
+        // Their routes first, so that every arrow and name stays on top of every line.
+        if (cfg.PartyRoutes)
+        {
+            foreach (PartyMember m in members)
+            {
+                if (!m.HasPosition || m.TargetX is not double tx || m.TargetY is not double ty) continue;
+                Point from = toScreen(m.X, m.Y), target = toScreen(tx, ty);
+                int colour = Math.Clamp(m.Color, 0, Colors.Length - 1);
+                bool faded = IsStale(m);
+                dc.PushOpacity(faded ? 0.4 : 0.9);
+                if (!m.TargetWalk && m.Route is Route route && m.RoutedTo == (tx, ty))
+                {
+                    var line = new StreamGeometry();
+                    using (StreamGeometryContext g = line.Open())
+                    {
+                        g.BeginFigure(from, isFilled: false, isClosed: false);
+                        Point last = from;
+                        for (int i = m.Nearest + 1; i < route.Points.Length; i++)
+                        {
+                            Point p = toScreen(route.Points[i].X, route.Points[i].Y);
+                            // Skip points that would land on the same pixel; always keep the final one.
+                            if (i < route.Points.Length - 1 && Math.Abs(p.X - last.X) + Math.Abs(p.Y - last.Y) < 1.5) continue;
+                            g.LineTo(p, isStroked: true, isSmoothJoin: true);
+                            last = p;
+                        }
+                    }
+                    line.Freeze();
+                    dc.DrawGeometry(null, RouteEdge, line);
+                    dc.DrawGeometry(null, RoutePens[colour], line);
+                }
+                else
+                {
+                    // On foot, or until the road route is ready: straight at the target.
+                    dc.DrawLine(DashPens[colour], from, target);
+                }
+                dc.DrawEllipse(Colors[colour], TargetRing, target, 5 * scale, 5 * scale);
+                dc.Pop();
+            }
+        }
+
         foreach (PartyMember m in members)
         {
             if (!m.HasPosition) continue;
@@ -575,6 +731,19 @@ public sealed class Party : IDisposable
     }
 
     private static readonly Pen RimPen = MapView.FrozenPen(System.Windows.Media.Colors.Black, 1.5);
+    private static readonly Pen TargetRing = MapView.FrozenPen(System.Windows.Media.Colors.White, 2);
+    private static readonly Pen RouteEdge = MakePen(Ui.Make(0xB0, 0, 0, 0), 5, dashed: false);
+    // Thinner than the player's own route, so that one's own always reads as the main one.
+    private static readonly Pen[] RoutePens = Colors.Select(c => MakePen(c, 3, dashed: false)).ToArray();
+    private static readonly Pen[] DashPens = Colors.Select(c => MakePen(c, 2.5, dashed: true)).ToArray();
+
+    private static Pen MakePen(Brush brush, double thickness, bool dashed)
+    {
+        var pen = new Pen(brush, thickness) { LineJoin = PenLineJoin.Round, StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        if (dashed) pen.DashStyle = new DashStyle(new double[] { 3, 2 }, 0);
+        pen.Freeze();
+        return pen;
+    }
     private static readonly Geometry RimPointer = MakeRimPointer();
 
     private static Geometry MakeRimPointer()

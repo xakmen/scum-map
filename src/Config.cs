@@ -108,6 +108,8 @@ public sealed class Config
     public int PartyColor { get; set; } = -1;
     /// <summary>Tell the group where the player is; off, the player only watches.</summary>
     public bool PartyShare { get; set; } = true;
+    /// <summary>Draw the others' navigation targets and the routes to them.</summary>
+    public bool PartyRoutes { get; set; } = true;
     /// <summary>Random, made once: lets the server tell this program reconnecting from a newcomer. Never shown to others.</summary>
     public string PartyKey { get; set; } = "";
 
