@@ -247,6 +247,25 @@ public static class Program
             late.Leave();
             Check("leaving is seen", Wait(() => me.Members.Count == 2));
 
+            // The real program joins with its windows up: the panel on screen, both maps listening.
+            Services s2 = MakeServices(Settings("З вікнами", 6), out MapLayers layers2);
+            var full2 = new FullMapView(s2.Cfg, layers2, s2.Player, s2.Markers, s2.Custom, s2.Nav, s2.Party);
+            var shown = new Window { Width = 420, Height = 700, Left = -2000, Top = -2000, ShowActivated = false, ShowInTaskbar = false,
+                Content = new System.Windows.Controls.StackPanel { Children = { new MenuPanel(s2), new PartyPanel(s2), full2 } } };
+            shown.Show();
+            s2.Party.Moved += s2.Player.InvalidateVisual;
+            s2.Player.SetStatus(TrackerStatus.Tracking);
+            s2.Player.AddSample(new Location(x + 500, y, 0, 10));
+            s2.Party.Report(new Location(x + 500, y, 0, 10));
+            s2.Party.Join(code);
+            Check("joining with the windows up gets online", Wait(() => s2.Party.State == PartyState.Online));
+            Pump(1.2);
+            s2.Party.Report(new Location(x + 600, y, 0, 10));
+            Check("and its position reaches the others", Wait(() => Seen(me, "З вікнами") is { HasPosition: true }, 4));
+            s2.Party.Leave();
+            shown.Close();
+            Check("it leaves", Wait(() => me.Members.Count == 2));
+
             // Anna walks east for a few seconds; the picture of her should follow.
             for (int i = 1; i <= 4; i++)
             {

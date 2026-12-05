@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Text;
@@ -67,7 +68,43 @@ public sealed class Party : IDisposable
 
     public static Brush ColorOf(int index) => Colors[Math.Clamp(index, 0, Colors.Length - 1)];
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    // One way out to the server for everything here, so that a slow route is never waited on (see OpenAsync).
+    private static readonly SocketsHttpHandler Handler = new() { ConnectCallback = OpenAsync };
+    private static readonly HttpMessageInvoker Invoker = new(Handler);
+    private static readonly HttpClient Http = new(Handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(15) };
+
+    /// <summary>
+    /// Opens the connection itself instead of leaving it to .NET, which tries the server's addresses one
+    /// after another, IPv6 first, and waits some twenty seconds on each that does not answer. Many home
+    /// networks hand out IPv6 addresses that lead nowhere; there joining a group took the better part of a minute.
+    /// Here IPv4 goes first and no address is given more than a few seconds.
+    /// </summary>
+    private static async ValueTask<Stream> OpenAsync(SocketsHttpConnectionContext context, CancellationToken stop)
+    {
+        IPAddress[] addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, stop);
+        Exception? last = null;
+        foreach (IPAddress address in addresses.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1))
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            limit.CancelAfter(TimeSpan.FromSeconds(4));
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), limit.Token);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception e) when (e is SocketException or OperationCanceledException)
+            {
+                socket.Dispose();
+                last = e;
+                if (stop.IsCancellationRequested) throw;
+            }
+        }
+        throw last ?? new SocketException((int)SocketError.HostNotFound);
+    }
+
+    /// <summary>A whole attempt to get in (find the server, connect, shake hands) may take this long.</summary>
+    private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(12);
 
     private readonly Config cfg;
     private readonly List<PartyMember> members = new();
@@ -213,8 +250,9 @@ public sealed class Party : IDisposable
         var address = new UriBuilder(new Uri(server, $"/groups/{code}/ws")) { Query = $"v={Protocol}" };
         address.Scheme = server.Scheme == Uri.UriSchemeHttp ? "ws" : "wss";
 
-        int wait = 2;
+        int wait = 1;
         bool wasOnline = false;
+        var watch = new Stopwatch();
         while (!stop.IsCancellationRequested)
         {
             Set(wasOnline ? PartyState.Reconnecting : PartyState.Connecting);
@@ -223,9 +261,15 @@ public sealed class Party : IDisposable
             ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
             ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(15);
             ws.Options.CollectHttpResponseDetails = true;
+            watch.Restart();
             try
             {
-                await ws.ConnectAsync(address.Uri, stop);
+                using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(stop))
+                {
+                    attempt.CancelAfter(AttemptLimit);
+                    await ws.ConnectAsync(address.Uri, Invoker, attempt.Token);
+                }
+                Log.Write(cfg, $"group: connected in {watch.ElapsedMilliseconds} ms");
                 socket = ws;
                 lastSentAt = double.NegativeInfinity;
                 await SendAsync(ws, new JsonObject
@@ -234,8 +278,9 @@ public sealed class Party : IDisposable
                 }, stop);
                 WebSocketCloseStatus? closed = await ReceiveAsync(ws, stop);
                 if (stop.IsCancellationRequested) return;
+                Log.Write(cfg, $"group: connection closed by the server ({(int?)closed}) after {watch.Elapsed.TotalSeconds:0} s");
                 if ((int?)closed == 4000) { cfg.PartyCode = ""; cfg.Save(); Fail("Групу відкрито в іншій копії програми"); return; }
-                if (State == PartyState.Online) { wasOnline = true; wait = 2; }
+                if (State == PartyState.Online) { wasOnline = true; wait = 1; }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
@@ -244,6 +289,8 @@ public sealed class Party : IDisposable
             catch (Exception e) when (e is WebSocketException or HttpRequestException or IOException or OperationCanceledException or JsonException)
             {
                 if (stop.IsCancellationRequested) return;
+                Log.Write(cfg, $"group: {(State == PartyState.Online ? "connection lost" : "could not connect")} after {watch.ElapsedMilliseconds} ms, "
+                    + $"http {(int)ws.HttpStatusCode}: {e.GetType().Name}: {e.Message}");
                 // The server turned the handshake down: trying again would not help.
                 string? refusal = ws.HttpStatusCode switch
                 {
@@ -259,7 +306,7 @@ public sealed class Party : IDisposable
                     Fail(refusal);
                     return;
                 }
-                if (State == PartyState.Online) { wasOnline = true; wait = 2; }
+                if (State == PartyState.Online) { wasOnline = true; wait = 1; }
             }
             finally
             {
@@ -337,6 +384,7 @@ public sealed class Party : IDisposable
                     if (Number(other, "x") is double x && Number(other, "y") is double y) Place(member, x, y, Number(other, "yaw"));
                 }
                 Error = "";
+                Log.Write(cfg, $"group: in, {members.Count} others");
                 Set(PartyState.Online);
                 // The others should not wait for the next step to learn where we are.
                 if (latest is Location known && clock.Elapsed.TotalSeconds - latestAt < 5) Report(known);

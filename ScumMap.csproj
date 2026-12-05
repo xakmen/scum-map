@@ -14,7 +14,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- Bump this for every release; the release tag must be "v" + this number. -->
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <!-- GitHub repository the program updates itself from. -->
     <UpdateRepo>xakmen/scum-map</UpdateRepo>
     <!-- Server behind the groups (see server/); config.json can name another. -->
